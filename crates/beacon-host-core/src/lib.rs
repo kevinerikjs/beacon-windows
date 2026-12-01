@@ -77,6 +77,9 @@ struct Client {
     rtc: Option<Arc<rtc::Rtc>>,
     video_codec: VideoCodec,
     audio_codec: AudioCodec,
+    /// `video_pause` (picture in picture closed, app in the background): no video until
+    /// `video_resume`, which restarts from parameter sets and a keyframe.
+    video_paused: bool,
     signed_in: bool,
     wants_audio: bool,
     /// Dropping video until the next keyframe after a full queue.
@@ -101,6 +104,7 @@ impl Host {
         let mut caps = caps;
         caps.supports_encryption = true;
         caps.supports_clock_sync = true;
+        caps.supports_video_hold = true;
         Arc::new(Self {
             caps: Mutex::new(caps),
             store,
@@ -157,6 +161,9 @@ impl Host {
     pub fn broadcast_video(&self, frame_number: u32, pts_micros: i64, keyframe: bool, annex_b: &[u8]) {
         #[cfg(feature = "rtc")]
         for c in self.clients.lock().unwrap().values() {
+            if c.video_paused {
+                continue;
+            }
             if let Some(r) = c.rtc.as_ref().filter(|r| r.is_ready()) {
                 if !r.send_video(annex_b, pts_micros, c.video_codec == VideoCodec::Hevc, keyframe) && !keyframe {
                     self.delegate.keyframe_needed();
@@ -164,7 +171,7 @@ impl Host {
             }
         }
         let bodies: Vec<Vec<u8>> = packet::video_packets(frame_number, pts_micros, keyframe, annex_b).iter().map(Packet::encode).collect();
-        self.fan_out(|c| !c.on_rtc(), &bodies, true);
+        self.fan_out(|c| !c.on_rtc() && !c.video_paused, &bodies, true);
         if keyframe {
             for c in self.clients.lock().unwrap().values() {
                 c.waiting_for_keyframe.store(false, Ordering::Relaxed);
@@ -282,6 +289,7 @@ impl Host {
             rtc: None,
             video_codec: VideoCodec::H264,
             audio_codec: AudioCodec::PcmF32le,
+            video_paused: false,
             signed_in: false,
             wants_audio: true,
             waiting_for_keyframe: AtomicBool::new(false),
@@ -441,6 +449,20 @@ impl Host {
                         log::warn!("session {id}: transport answer not accepted");
                     }
                 }
+            }
+            "video_pause" => {
+                if let Some(c) = self.clients.lock().unwrap().get_mut(&id) {
+                    c.video_paused = true;
+                }
+            }
+            "video_resume" => {
+                let resumed = self.clients.lock().unwrap().get_mut(&id).map(|c| std::mem::replace(&mut c.video_paused, false)).unwrap_or(false);
+                if resumed {
+                    if let Some((codec, ps)) = self.last_parameter_sets.lock().unwrap().clone() {
+                        let _ = tx.try_send(Outbound::Frame(packet::parameter_sets_packet(codec, &ps).encode()));
+                    }
+                }
+                self.delegate.keyframe_needed();
             }
             "audio_enable_request" => {
                 if let Some(enabled) = msg.field("enabled").and_then(|v| v.as_bool()) {

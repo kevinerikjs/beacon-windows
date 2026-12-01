@@ -182,6 +182,43 @@ fn main() {
         }
     }
 
+    if std::env::var_os("FAKE_SESSION").is_some() {
+        // Pause: no video for 1.5 s. Resume: parameter sets and a keyframe come back.
+        link.send(&ControlMessage::new("video_pause", None).encode());
+        std::thread::sleep(Duration::from_millis(300));
+        let (mut v, start) = (0, Instant::now());
+        while start.elapsed() < Duration::from_millis(1500) {
+            match link.packet() {
+                Some(p) if matches!(p.kind, PacketType::Video | PacketType::VideoKeyframe) => v += 1,
+                Some(_) => {}
+                None => break,
+            }
+        }
+        println!("paused: {v} video packets in 1.5 s");
+        link.send(&ControlMessage::new("video_resume", None).encode());
+        let (mut ps, mut key, start) = (0, 0, Instant::now());
+        while start.elapsed() < Duration::from_secs(2) && key == 0 {
+            match link.packet() {
+                Some(p) if p.kind == PacketType::ParameterSets => ps += 1,
+                Some(p) if p.kind == PacketType::VideoKeyframe => key += 1,
+                Some(_) => {}
+                None => break,
+            }
+        }
+        println!("resumed: {ps} parameter sets, keyframe {}", if key > 0 { "yes" } else { "no" });
+        // Auto with poor feedback, then a bitrate cap.
+        link.send(&ControlMessage::new("quality_request", Some(serde_json::json!({ "preset": "auto" }))).encode());
+        for _ in 0..6 {
+            link.send(&ControlMessage::new("quality_feedback", Some(serde_json::json!({ "quality": 0.3 }))).encode());
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_millis(600) { if link.packet().is_none() { break } }
+        }
+        link.send(&ControlMessage::new("bitrate_cap_request", Some(serde_json::json!({ "bitsPerSecond": 1_000_000 }))).encode());
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(800) { if link.packet().is_none() { break } }
+        println!("session test done");
+    }
+
     let tap = serde_json::json!({ "key": "play_pause", "click": { "x": 0.33, "y": 0.97, "button": "left" } });
     link.send(&ControlMessage::new("media_key", Some(tap)).encode());
     std::thread::sleep(Duration::from_millis(1500));

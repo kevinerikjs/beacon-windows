@@ -151,7 +151,17 @@ impl HostDelegate for App {
             }
             "video_resume" | "stream_request" => self.video.keyframe.store(true, Ordering::SeqCst),
             // Pausing is the client's choice; the encoder keeps running for other clients.
-            "audio_enable_request" => {}
+            "audio_enable_request" | "video_pause" => {}
+            "quality_feedback" => {
+                if let Some(q) = m.field("quality").and_then(|v| v.as_f64()) {
+                    self.video.report_quality(q);
+                }
+            }
+            "bitrate_cap_request" => {
+                let cap = m.field("bitsPerSecond").and_then(|v| v.as_u64()).unwrap_or(0);
+                log::info!("session {session}: bitrate cap {}", if cap == 0 { "lifted".to_string() } else { format!("{} kbps", cap / 1000) });
+                self.video.bitrate_cap.store(cap, Ordering::SeqCst);
+            }
             other => log::info!("session {session}: {other} (not handled yet)"),
         }
     }

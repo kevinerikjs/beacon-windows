@@ -25,11 +25,61 @@ pub struct VideoControl {
     pub restart: AtomicBool,
     pub keyframe: AtomicBool,
     pub running: AtomicBool,
+    /// bitrate_cap_request in bits per second; 0 means none.
+    pub bitrate_cap: std::sync::atomic::AtomicU64,
+    /// Smoothed quality_feedback (0...1) for the "auto" ladder.
+    pub feedback: Mutex<Option<f64>>,
 }
 
 impl VideoControl {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self { preset: Mutex::new("1080p30".into()), restart: AtomicBool::new(true), keyframe: AtomicBool::new(true), running: AtomicBool::new(true) })
+        Arc::new(Self {
+            preset: Mutex::new("1080p30".into()),
+            restart: AtomicBool::new(true),
+            keyframe: AtomicBool::new(true),
+            running: AtomicBool::new(true),
+            bitrate_cap: Default::default(),
+            feedback: Mutex::new(None),
+        })
+    }
+
+    /// A client's quality_feedback.
+    pub fn report_quality(&self, q: f64) {
+        let mut f = self.feedback.lock().unwrap();
+        *f = Some(match *f {
+            Some(prev) => prev * 0.7 + q.clamp(0.0, 1.0) * 0.3,
+            None => q.clamp(0.0, 1.0),
+        });
+    }
+}
+
+/// "auto": 360p to 1080p60, like Beacon for Mac's ladder. Steps down after 2 s of poor
+/// playback feedback, up after 6 s of good.
+struct Ladder {
+    tier: usize,
+    since: Instant,
+}
+
+const LADDER: [&str; 6] = ["360p30", "480p30", "720p30", "720p60", "1080p30", "1080p60"];
+
+impl Ladder {
+    fn new() -> Self {
+        Self { tier: 2, since: Instant::now() }
+    }
+
+    /// The tier after this feedback; changes at most every 2 s.
+    fn step(&mut self, feedback: Option<f64>) -> &'static str {
+        if let Some(q) = feedback {
+            let held = self.since.elapsed();
+            if q < 0.6 && held > Duration::from_secs(2) && self.tier > 0 {
+                self.tier -= 1;
+                self.since = Instant::now();
+            } else if q > 0.9 && held > Duration::from_secs(6) && self.tier + 1 < LADDER.len() {
+                self.tier += 1;
+                self.since = Instant::now();
+            }
+        }
+        LADDER[self.tier]
     }
 }
 
@@ -129,8 +179,12 @@ enum Engine {
     OpenH264(Encoder),
 }
 
-fn start_engine(w: usize, h: usize, fps: f64) -> Option<Engine> {
-    match MfEncoder::new(w as u32, h as u32, fps as u32, bitrate(w, h, fps)) {
+fn start_engine(w: usize, h: usize, fps: f64, cap: u64) -> Option<Engine> {
+    let mut rate = bitrate(w, h, fps);
+    if cap > 0 {
+        rate = rate.min(cap.max(250_000) as u32);
+    }
+    match MfEncoder::new(w as u32, h as u32, fps as u32, rate) {
         Ok(e) => {
             log::info!("encoder: {} ({})", e.name, if e.hardware { "hardware" } else { "software" });
             return Some(Engine::Mf(e));
@@ -173,6 +227,9 @@ pub fn run(host: Arc<Host>, latest: Arc<Latest>, control: Arc<VideoControl>) {
     let mut fps = 30.0;
     let mut last_seq = 0u64;
     let mut last_lock: Option<[f64; 4]> = None;
+    let mut ladder = Ladder::new();
+    let mut active_preset = String::new();
+    let mut active_cap = 0u64;
     let mut last_ps: Vec<u8> = vec![];
     let mut frame_number = 0u32;
     let mut last_sent = Instant::now() - Duration::from_secs(10);
@@ -196,13 +253,23 @@ pub fn run(host: Arc<Host>, latest: Arc<Latest>, control: Arc<VideoControl>) {
             last_lock = lock;
             control.keyframe.store(true, Ordering::SeqCst);
         }
-        let preset = control.preset.lock().unwrap().clone();
+        let chosen = control.preset.lock().unwrap().clone();
+        let preset = if chosen == "auto" { ladder.step(*control.feedback.lock().unwrap()).to_string() } else { chosen.clone() };
+        let cap = control.bitrate_cap.load(Ordering::Relaxed);
+        if preset != active_preset || cap != active_cap {
+            if chosen == "auto" && !active_preset.is_empty() && preset != active_preset {
+                log::info!("auto quality: {active_preset} -> {preset}");
+            }
+            active_preset = preset.clone();
+            active_cap = cap;
+            control.restart.store(true, Ordering::SeqCst);
+        }
         if control.restart.swap(false, Ordering::SeqCst) || encoder.is_none() || src_size != (frame.width, frame.height) {
             src_size = (frame.width, frame.height);
             size = frame_size(frame.width, frame.height, &preset);
             fps = preset_target(&preset).1;
             drop(encoder.take()); // the old session ends before the new one starts
-            encoder = start_engine(size.0, size.1, fps);
+            encoder = start_engine(size.0, size.1, fps, cap);
             if encoder.is_none() {
                 continue;
             }
