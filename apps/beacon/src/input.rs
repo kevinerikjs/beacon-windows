@@ -15,7 +15,11 @@ const CONTROL: u64 = 0x1000;
 
 fn send(inputs: &[INPUT]) {
     if !inputs.is_empty() {
-        unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+        let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+        if sent as usize != inputs.len() {
+            // Blocked by UIPI (an elevated window has focus) or the secure desktop (UAC, lock screen).
+            log::warn!("SendInput sent {sent} of {} events: {}", inputs.len(), windows::core::Error::from_win32());
+        }
     }
 }
 
@@ -190,13 +194,18 @@ fn num(v: &Value, k: &str) -> Option<f64> {
 /// Handles one `media_key` message.
 pub fn media_key(msg: &ControlMessage) {
     let Some(p) = msg.payload.as_ref() else { return };
-    // `controlID` names a button this host advertised and takes precedence over `key`.
-    // An ID we don't know (another host's layout, a test tool) is ignored.
-    if let Some(id) = p.get("controlID").and_then(Value::as_str) {
-        if let Some(button) = crate::controls::button(id) {
-            run_button(&button, p.get("text").and_then(Value::as_str));
+    // Beam tags clicks, pointer events and live keyboard keys with the ID of the click or
+    // keyboard button that is on, so those payloads come first; a bare `controlID` (with
+    // `text` for a prompt button) is a tap on one of our phone buttons.
+    let is_input = ["click", "pointer", "keystroke", "specialKey"].iter().any(|k| p.get(*k).is_some());
+    if !is_input {
+        if let Some(id) = p.get("controlID").and_then(Value::as_str) {
+            // An ID we don't know (another host's layout, a test tool) is ignored.
+            if let Some(button) = crate::controls::button(id) {
+                run_button(&button, p.get("text").and_then(Value::as_str));
+            }
+            return;
         }
-        return;
     }
     if let Some(click) = p.get("click") {
         let (x, y) = (num(click, "x").unwrap_or(0.5), num(click, "y").unwrap_or(0.5));

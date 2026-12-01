@@ -82,7 +82,7 @@ static BUTTONS: Mutex<Vec<Button>> = Mutex::new(Vec::new());
 /// Reads phone-buttons.json (writing the default the first time). Returns whether it changed.
 pub fn load() -> bool {
     let p = path();
-    let buttons = match std::fs::read(&p).ok().and_then(|bytes| serde_json::from_slice::<File>(&bytes).ok()) {
+    let buttons = match std::fs::read(&p).ok().and_then(|bytes| serde_json::from_slice::<File>(crate::logging::strip_bom(&bytes)).ok()) {
         Some(f) if !f.buttons.is_empty() => f.buttons.into_iter().take(8).collect(),
         Some(_) => default_buttons(),
         None => {

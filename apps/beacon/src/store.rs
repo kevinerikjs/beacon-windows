@@ -29,7 +29,7 @@ pub struct DpapiStore {
 
 impl DpapiStore {
     pub fn open(path: PathBuf) -> Self {
-        let file = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let file = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(crate::logging::strip_bom(&b)).ok()).unwrap_or_default();
         Self { path, file: Mutex::new(file) }
     }
 

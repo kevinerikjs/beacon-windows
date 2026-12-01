@@ -219,10 +219,12 @@ fn main() {
         println!("session test done");
     }
 
-    let tap = serde_json::json!({ "key": "play_pause", "click": { "x": 0.33, "y": 0.97, "button": "left" } });
+    // Like Beam: a click carries the ID of the click-mode button that is on, a live
+    // keyboard key the ID of the keyboard button (Beacon for Windows' defaults: win.0, win.6).
+    let tap = serde_json::json!({ "key": "play_pause", "controlID": "win.0", "click": { "x": 0.33, "y": 0.97, "button": "left" } });
     link.send(&ControlMessage::new("media_key", Some(tap)).encode());
     std::thread::sleep(Duration::from_millis(1500));
-    let typed = serde_json::json!({ "key": "play_pause", "keystroke": "beacon" });
+    let typed = serde_json::json!({ "key": "play_pause", "controlID": "win.6", "keystroke": "beacon" });
     link.send(&ControlMessage::new("media_key", Some(typed)).encode());
     std::thread::sleep(Duration::from_millis(1500));
     println!("sent a tap on Start and typed \"beacon\"");

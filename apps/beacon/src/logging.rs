@@ -38,3 +38,8 @@ pub fn init() {
     let _ = log::set_logger(logger);
     log::set_max_level(log::LevelFilter::Info);
 }
+
+/// Notepad and PowerShell 5 can save UTF-8 with a byte order mark, which serde_json rejects.
+pub fn strip_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
+}
