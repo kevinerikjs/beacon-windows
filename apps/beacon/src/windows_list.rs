@@ -47,7 +47,41 @@ fn app_of(hwnd: HWND) -> String {
         return String::new();
     }
     let path = String::from_utf16_lossy(&buf[..len as usize]);
-    std::path::Path::new(&path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+    file_description(&path).unwrap_or_else(|| std::path::Path::new(&path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default())
+}
+
+/// The name an app gives itself ("Notepad", "Google Chrome"), from its version resource.
+fn file_description(path: &str) -> Option<String> {
+    use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let size = GetFileVersionInfoSizeW(windows::core::PCWSTR(wide.as_ptr()), None);
+        if size == 0 {
+            return None;
+        }
+        let mut data = vec![0u8; size as usize];
+        GetFileVersionInfoW(windows::core::PCWSTR(wide.as_ptr()), None, size, data.as_mut_ptr() as *mut _).ok()?;
+        // The first language and code page the file lists.
+        let mut ptr = std::ptr::null_mut();
+        let mut len = 0u32;
+        if !VerQueryValueW(data.as_ptr() as *const _, windows::core::w!("\\VarFileInfo\\Translation"), &mut ptr, &mut len).as_bool() || len < 4 {
+            return None;
+        }
+        let lang = *(ptr as *const u16);
+        let cp = *(ptr as *const u16).add(1);
+        for key in ["FileDescription", "ProductName"] {
+            let query: Vec<u16> = format!("\\StringFileInfo\\{lang:04x}{cp:04x}\\{key}").encode_utf16().chain(std::iter::once(0)).collect();
+            let mut p = std::ptr::null_mut();
+            let mut l = 0u32;
+            if VerQueryValueW(data.as_ptr() as *const _, windows::core::PCWSTR(query.as_ptr()), &mut p, &mut l).as_bool() && l > 1 {
+                let text = String::from_utf16_lossy(std::slice::from_raw_parts(p as *const u16, l as usize - 1)).trim().to_string();
+                if !text.is_empty() {
+                    return Some(text);
+                }
+            }
+        }
+        None
+    }
 }
 
 fn pid_of(hwnd: HWND) -> u32 {

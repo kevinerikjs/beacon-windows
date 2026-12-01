@@ -52,6 +52,9 @@ impl App {
             Ok(c) => {
                 *self.capture.lock().unwrap() = Some(c);
                 state::set_window(window);
+                // Remembered for "No default (last used)" in Settings, Display, On Connect.
+                let last = window.and_then(|id| windows_list::list().into_iter().find(|w| w.id == id)).map(|w| (w.app, w.title));
+                crate::settings::update(|s| s.last_window = last);
                 self.video.keyframe.store(true, Ordering::SeqCst);
                 true
             }
@@ -73,6 +76,27 @@ impl App {
                 ControlMessage::capture_mode_changed(Some((id as u64, &title, &app)))
             }
             None => ControlMessage::capture_mode_changed(None),
+        }
+    }
+
+    /// Settings, Display, On Connect: where a stream starts when the first device signs in.
+    fn apply_default_target(&self) {
+        use crate::settings::DefaultTarget;
+        let s = crate::settings::get();
+        let wanted = match s.default_target {
+            DefaultTarget::Display => None,
+            DefaultTarget::Window { app, title } => Some((app, title)),
+            DefaultTarget::Last => s.last_window.clone(),
+        };
+        let target = wanted.and_then(|(app, title)| {
+            let list = windows_list::list();
+            list.iter()
+                .find(|w| w.app == app && w.title == title)
+                .or_else(|| list.iter().find(|w| w.app == app))
+                .map(|w| w.id)
+        });
+        if target != state::get().window {
+            self.switch_capture(target);
         }
     }
 
@@ -101,6 +125,14 @@ impl HostDelegate for App {
 
     fn session_started(&self, session: SessionId, info: &SessionInfo) {
         log::info!("session {session} signed in from {} ({:?}, {:?})", info.peer, info.video_codec, info.audio_codec);
+        if self.host().map(|h| h.signed_in_count()).unwrap_or(0) <= 1 {
+            self.apply_default_target();
+        }
+        ui::session_started(ui::Session {
+            id: session,
+            device_id: info.device_id.clone(),
+            name: info.device_name.clone().unwrap_or_else(|| "iPhone".into()),
+        });
         if let (Some(host), Some(f)) = (self.host(), self.audio_format.lock().unwrap().as_ref()) {
             host.send_control(Some(session), &ControlMessage::audio_format_changed(f.sample_rate as f64, f.channels));
         }
@@ -113,6 +145,7 @@ impl HostDelegate for App {
 
     fn session_ended(&self, session: SessionId) {
         log::info!("session {session} ended");
+        ui::session_ended(session);
     }
 
     fn control(&self, session: SessionId, m: &ControlMessage) {
@@ -167,6 +200,9 @@ impl HostDelegate for App {
     }
 
     fn controller(&self, _s: SessionId, attached: bool, r: &ControllerReport) {
+        if !crate::settings::get().controller_enabled {
+            return;
+        }
         self.gamepad.report(attached, r);
     }
 
@@ -175,7 +211,38 @@ impl HostDelegate for App {
     }
 }
 
+/// `--settings[=general|controls|display|devices]` and `--picker`: what a second launch asks
+/// the running Beacon to open.
+fn open_request() -> usize {
+    for a in std::env::args() {
+        match a.as_str() {
+            "--settings" | "--settings=general" => return 0,
+            "--settings=controls" => return 1,
+            "--settings=display" => return 2,
+            "--settings=devices" => return 3,
+            "--picker" => return 9,
+            _ => {}
+        }
+    }
+    0
+}
+
 pub fn run() {
+    // One Beacon per Windows account: starting it again opens Settings in the running one.
+    unsafe {
+        use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+        let _mutex = windows::Win32::System::Threading::CreateMutexW(None, false, windows::core::w!("Local\\BeaconForWindows"));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
+            if let Ok(tray) = FindWindowW(windows::core::w!("BeaconTray"), windows::core::PCWSTR::null()) {
+                // This launch is what the person just did, so it may hand the front to Beacon.
+                let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(windows::Win32::UI::WindowsAndMessaging::ASFW_ANY);
+                let _ = PostMessageW(Some(tray), ui::WM_OPEN_SETTINGS, windows::Win32::Foundation::WPARAM(open_request()), windows::Win32::Foundation::LPARAM(0));
+            }
+            return;
+        }
+        std::mem::forget(_mutex);
+    }
     logging::init();
     unsafe {
         let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -204,9 +271,9 @@ pub fn run() {
         supports_pointer: true,
         supports_window_selection: true,
         // Only with ViGEmBus installed (it needs x64 Windows).
-        supports_controller_input: crate::gamepad::available(),
+        supports_controller_input: crate::gamepad::available() && crate::settings::get().controller_enabled,
         supports_audio_toggle: true,
-        controls: { crate::controls::load(); crate::controls::wire() },
+        controls: crate::controls::wire(),
         maximum_video_dimension: Some(w.max(h) as u32),
         // HEVC first when a hardware HEVC encoder exists, like Beacon for Mac.
         video_codecs: if crate::mf::MfEncoder::hevc_available() { vec![VideoCodec::Hevc, VideoCodec::H264] } else { vec![VideoCodec::H264] },
@@ -226,17 +293,8 @@ pub fn run() {
     });
     let _ = app.me.set(Arc::downgrade(&app));
     let host = Host::new(caps, store.clone(), app.clone());
-    {
-        // phone-buttons.json edits reach the next connection.
-        let host = host.clone();
-        std::thread::Builder::new().name("beacon-buttons".into()).spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_secs(2));
-            if crate::controls::load() {
-                log::info!("phone buttons changed; the phone gets them on its next connection");
-                host.set_capabilities(|c| c.controls = crate::controls::wire());
-            }
-        }).ok();
-    }
+    // A stream starts at the preferred quality until the phone asks for another.
+    *app.video.preset.lock().unwrap() = crate::settings::get().preferred_preset;
     // UDP media (rtc2) on by default; BEACON_NO_UDP=1 keeps everything on TCP.
     host.offer_rtc.store(std::env::var_os("BEACON_NO_UDP").is_none(), std::sync::atomic::Ordering::Relaxed);
     *app.host.lock().unwrap() = Some(host.clone());
@@ -267,7 +325,25 @@ pub fn run() {
     let actions = {
         let (app_d, host_d) = (app.clone(), host.clone());
         let (store_f, host_f) = (store.clone(), host.clone());
+        let host_s = host.clone();
+        let host_c = host.clone();
+        let (host_g, app_g) = (host.clone(), app.clone());
+        let app_p = app.clone();
         ui::UiActions {
+            stop_streaming: Box::new(move || {
+                log::info!("stop streaming from the menu");
+                host_s.disconnect_all();
+            }),
+            controls_changed: Box::new(move || {
+                // Like Beacon for Mac: a phone gets the bar when it signs in.
+                host_c.set_capabilities(|c| c.controls = crate::controls::wire());
+            }),
+            controller_changed: Box::new(move || {
+                let on = crate::gamepad::available() && crate::settings::get().controller_enabled;
+                host_g.set_capabilities(|c| c.supports_controller_input = on);
+                app_g.gamepad.unplug();
+            }),
+            current_preset: Box::new(move || app_p.video.preset.lock().unwrap().clone()),
             select_display: Box::new(move |name| {
                 log::info!("streaming display {name}");
                 state::set_display_name(&name);
@@ -292,5 +368,8 @@ pub fn run() {
             }),
         }
     };
-    ui::run(host, store, actions);
+    ui::start(host, store, actions);
+    loop {
+        std::thread::park();
+    }
 }

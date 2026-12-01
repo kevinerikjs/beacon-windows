@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Beam a Specific Window</title>
+<link rel="stylesheet" href="beacon.css">
+<style>
+  html, body { background: linear-gradient(135deg, #17171c, #0f0f14); color: #fff; color-scheme: dark; }
+  body { display: flex; flex-direction: column; gap: 18px; padding: 22px; }
+  .top { display: flex; align-items: flex-start; }
+  .top h1 { margin: 0; font-size: 24px; font-weight: 600; }
+  .top p { margin: 4px 0 0; color: rgba(255, 255, 255, 0.55); font-size: 13px; }
+  .grid { flex: 1; overflow-y: auto; display: grid; grid-template-columns: 1fr 1fr; gap: 18px; align-content: start; padding-bottom: 12px; }
+  .card { border: 0; border-radius: 14px; padding: 12px; text-align: left; color: inherit; display: flex; flex-direction: column; gap: 10px;
+          background: linear-gradient(135deg, rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.03)); }
+  .card:hover { background: linear-gradient(135deg, rgba(255, 255, 255, 0.13), rgba(255, 255, 255, 0.05)); }
+  .card.active { background: linear-gradient(135deg, rgba(249, 115, 22, 0.35), rgba(249, 115, 22, 0.12)); }
+  .shot { height: 220px; border-radius: 14px; background: rgba(0, 0, 0, 0.35); display: grid; place-content: center; overflow: hidden; }
+  .shot img { max-width: calc(100% - 20px); max-height: 200px; border-radius: 10px; object-fit: contain; display: block; margin: auto; }
+  .shot .icon { width: 36px; height: 36px; color: var(--orange); }
+  .shot .icon.dim { width: 28px; height: 28px; color: rgba(255, 255, 255, 0.45); }
+  .name { font-weight: 600; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .app { font-size: 11px; color: rgba(255, 255, 255, 0.55); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .btn { background: #3a3a3c; border-color: rgba(255, 255, 255, 0.12); color: #fff; }
+</style>
+</head>
+<body>
+  <div class="top">
+    <div style="flex:1"><h1>Share a specific window</h1><p>Pick a window below. Previews refresh continuously.</p></div>
+    <button class="btn" id="close">Close</button>
+  </div>
+  <div class="grid" id="grid"></div>
+<script src="icons.js"></script>
+<script src="beacon.js"></script>
+<script>
+"use strict";
+let state = { windows: [], current: null };
+let tick = 0;
+
+function render() {
+  const full = `<button class="card${state.current == null ? " active" : ""}" data-id="">
+    <div class="shot">${icon("monitor")}</div>
+    <div><div class="name">Full Display</div><div class="app">Stream the entire selected display</div></div></button>`;
+  $("#grid").innerHTML = full + state.windows.slice(0, 16).map((w) => `<button class="card${state.current === w.id ? " active" : ""}" data-id="${w.id}">
+    <div class="shot"><img src="thumb/${w.id}?t=${tick}" alt="" onerror="this.replaceWith(Object.assign(document.createElement('span'),{innerHTML:icon('app-window','dim')}))"></div>
+    <div><div class="name">${esc(w.title || w.app)}</div><div class="app">${esc(w.app)}</div></div></button>`).join("");
+  $$("#grid .card").forEach((c) => c.onclick = () => beacon.send("selectWindow", { id: c.dataset.id ? Number(c.dataset.id) : null }));
+}
+
+// Refresh the previews in place, without rebuilding the cards.
+function refreshImages() {
+  tick++;
+  $$("#grid img").forEach((img) => {
+    const fresh = new Image();
+    const id = img.closest(".card").dataset.id;
+    fresh.onload = () => { img.src = fresh.src; };
+    fresh.src = `thumb/${id}?t=${tick}`;
+  });
+}
+
+beacon.on((msg) => {
+  if (msg.type === "windows") {
+    const ids = (ws) => ws.map((w) => `${w.id}:${w.title}`).join("|");
+    const changed = ids(msg.windows) !== ids(state.windows) || msg.current !== state.current;
+    state = msg;
+    if (changed) render(); else refreshImages();
+  }
+});
+$("#close").onclick = () => beacon.send("close");
+setInterval(() => beacon.send("listWindows"), 1200);
+render();
+</script>
+</body>
+</html>

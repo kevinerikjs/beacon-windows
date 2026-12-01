@@ -35,7 +35,13 @@ fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
     if up {
         flags |= KEYEVENTF_KEYUP;
     }
-    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } } }
+    // Arrows, the navigation block, the Windows keys and right Ctrl/Alt are extended keys;
+    // without the flag some apps read the arrows as the number pad.
+    if matches!(vk.0, 0x21..=0x2E | 0x5B | 0x5C | 0x5D | 0x6F | 0x90 | 0xA3 | 0xA5) {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) } as u16;
+    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 } } }
 }
 
 fn unicode(unit: u16, up: bool) -> INPUT {
@@ -64,40 +70,84 @@ fn type_text(text: &str) {
     send(&v);
 }
 
-/// Beam's key row labels these Ctrl, Alt, Win and Shift for a Windows host (hostPlatform):
-/// ⌘ is Ctrl, ⌥ is Alt, ⌃ is the Windows key.
-/// A tap on one of the phone buttons (phone-buttons.json). Keyboard, click and modifier
-/// buttons work on the phone and never arrive here.
+/// A tap on one of the active layout's buttons. Keyboard, click and modifier buttons work
+/// on the phone and never arrive here.
 fn run_button(button: &crate::controls::Button, typed: Option<&str>) {
-    use crate::controls::{media_key, parse_chord};
-    if button.text {
-        if let Some(t) = typed {
-            type_text(t);
-            tap(VK_RETURN);
+    use crate::controls::Action;
+    match &button.action {
+        Action::Text { send_return, .. } => {
+            if let Some(t) = typed {
+                type_text(t);
+                if *send_return {
+                    tap(VK_RETURN);
+                }
+            }
         }
-        return;
+        Action::Key { vk, mods } => chord(&chord_modifiers(*mods), VIRTUAL_KEY(*vk)),
+        Action::Media { kind } => {
+            if let Some(vk) = media_vk(kind) {
+                tap(vk);
+            }
+        }
+        Action::Macro { id } => {
+            if let Some(m) = crate::controls::macro_by_id(id) {
+                play_macro(m);
+            }
+        }
+        _ => {}
     }
-    if let Some(keys) = &button.keys {
-        if let Some((mods, key)) = parse_chord(keys) {
-            chord(&mods, key);
-        }
-        return;
+}
+
+/// settings::MOD_* bits to the keys to hold.
+fn chord_modifiers(mods: u8) -> Vec<VIRTUAL_KEY> {
+    use crate::settings::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN};
+    let mut v = vec![];
+    if mods & MOD_CTRL != 0 {
+        v.push(VK_CONTROL);
     }
-    if let Some(vk) = button.media.as_deref().and_then(media_key) {
-        tap(vk);
-        return;
+    if mods & MOD_WIN != 0 {
+        v.push(VK_LWIN);
     }
-    for step in &button.steps {
-        if let Some((mods, key)) = step.keys.as_deref().and_then(parse_chord) {
-            chord(&mods, key);
-        }
-        if let Some(t) = &step.text {
-            type_text(t);
-        }
-        if let Some(ms) = step.wait_ms {
-            std::thread::sleep(std::time::Duration::from_millis(ms.min(5000)));
-        }
+    if mods & MOD_ALT != 0 {
+        v.push(VK_MENU);
     }
+    if mods & MOD_SHIFT != 0 {
+        v.push(VK_SHIFT);
+    }
+    v
+}
+
+pub fn media_vk(name: &str) -> Option<VIRTUAL_KEY> {
+    Some(match name {
+        "play_pause" => VK_MEDIA_PLAY_PAUSE,
+        "next" => VK_MEDIA_NEXT_TRACK,
+        "previous" => VK_MEDIA_PREV_TRACK,
+        "volume_up" => VK_VOLUME_UP,
+        "volume_down" => VK_VOLUME_DOWN,
+        "mute" => VK_VOLUME_MUTE,
+        _ => return None,
+    })
+}
+
+/// Plays a recorded macro on its own thread, with its recorded pauses (each capped at 10 s).
+pub fn play_macro(m: crate::controls::Macro) {
+    std::thread::spawn(move || {
+        let mut held: Vec<u16> = vec![];
+        for step in &m.steps {
+            if step.delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(step.delay_ms.min(10_000) as u64));
+            }
+            if step.down {
+                held.push(step.vk);
+            } else {
+                held.retain(|k| *k != step.vk);
+            }
+            send(&[key(VIRTUAL_KEY(step.vk), !step.down)]);
+        }
+        // Never leave a key down.
+        let ups: Vec<INPUT> = held.iter().map(|vk| key(VIRTUAL_KEY(*vk), true)).collect();
+        send(&ups);
+    });
 }
 
 fn modifier_keys(mask: u64) -> Vec<VIRTUAL_KEY> {

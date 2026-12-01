@@ -192,6 +192,14 @@ impl Host {
         self.fan_out(|c| c.wants_audio && c.audio_codec == codec && !c.on_rtc(), &[body], false);
     }
 
+    /// Ends every connection (the menu's Stop Streaming). Phones go back to their home
+    /// screen and can connect again.
+    pub fn disconnect_all(&self) {
+        for c in self.clients.lock().unwrap().values() {
+            let _ = c.tx.try_send(Outbound::Close);
+        }
+    }
+
     /// A device was forgotten on this computer: its connections are told `unpaired` (the
     /// phone drops its pairing) and closed.
     pub fn unpair(&self, device_id: &str) {

@@ -18,19 +18,29 @@ mod discovery;
 #[cfg(windows)]
 mod gamepad;
 #[cfg(windows)]
+mod http;
+#[cfg(windows)]
+mod keys;
+#[cfg(windows)]
 mod input;
 #[cfg(windows)]
 mod logging;
 #[cfg(windows)]
 mod mf;
 #[cfg(windows)]
+mod settings;
+#[cfg(windows)]
 mod state;
 #[cfg(windows)]
 mod store;
 #[cfg(windows)]
+mod thumbs;
+#[cfg(windows)]
 mod ui;
 #[cfg(windows)]
 mod video;
+#[cfg(windows)]
+mod web;
 #[cfg(windows)]
 mod windows_list;
 

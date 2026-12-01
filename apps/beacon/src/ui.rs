@@ -1,54 +1,80 @@
-//! The notification-area icon, its menu, and the pairing-code window. Runs the Win32 message
-//! loop on the main thread; the host engine reaches it through `show_code` / `hide_code`,
-//! which post messages to the tray window.
+//! The notification-area icon and its menu (laid out like Beacon for Mac's menu bar menu),
+//! and the windows: Settings, pairing, welcome and the window picker (see web.rs).
+//!
+//! All of it runs on one UI thread with a single-threaded COM apartment, which WebView2
+//! needs. Other threads reach it by posting messages to the tray window (`notify`).
 
-use crate::logging;
+use crate::settings::{self, DefaultTarget};
 use crate::store::DpapiStore;
+use crate::web::{self, Page};
 use beacon_host_core::Host;
+use serde_json::{json, Value};
 use std::sync::{Arc, Mutex, OnceLock};
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect, SelectObject,
-    SetBkMode, SetTextColor, DT_CENTER, DT_SINGLELINE, DT_VCENTER, FW_NORMAL, FW_SEMIBOLD, HGDIOBJ, PAINTSTRUCT, TRANSPARENT,
-};
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
-use windows::Win32::UI::Shell::{ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW};
+use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT};
+use windows::Win32::UI::Shell::{ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WM_TRAY: u32 = WM_APP + 1;
-const WM_SHOW_CODE: u32 = WM_APP + 2;
-const WM_HIDE_CODE: u32 = WM_APP + 3;
-const ID_START_WITH_WINDOWS: usize = 10;
-const ID_FORGET: usize = 11;
-const ID_LOG: usize = 12;
-const ID_QUIT: usize = 13;
-const ID_EDIT_BUTTONS: usize = 14;
+/// Something changed on another thread: refresh the tray tip and open windows.
+const WM_REFRESH: u32 = WM_APP + 2;
+const WM_PAIRING: u32 = WM_APP + 3;
+const WM_PAIRING_DONE: u32 = WM_APP + 4;
+const WM_FEEDBACK_DONE: u32 = WM_APP + 5;
+const WM_OPEN_WELCOME: u32 = WM_APP + 6;
+/// Another copy of Beacon was started: it asks this one to open Settings (wparam: tab).
+pub const WM_OPEN_SETTINGS: u32 = WM_APP + 7;
+
+const ID_STOP: usize = 10;
+const ID_PICKER: usize = 11;
+const ID_PAIR: usize = 12;
+const ID_PREFERENCES: usize = 13;
+const ID_UPDATES: usize = 14;
+const ID_QUIT: usize = 15;
 const ID_DISPLAY_BASE: usize = 100;
-const ID_DEVICE_BASE: usize = 200;
-const ID_WHOLE_SCREEN: usize = 15;
-const ID_WINDOW_BASE: usize = 300;
+const ID_UNPAIR_BASE: usize = 200;
 const HOTKEY_ID: i32 = 1;
 
-/// What the menu can ask the app to do.
+/// What the windows and the menu can ask the app to do.
 pub struct UiActions {
     pub select_display: Box<dyn Fn(String) + Send + Sync>,
     pub forget_device: Box<dyn Fn(String) + Send + Sync>,
     /// Stream one window (Some) or the whole screen (None), as if a phone asked.
     pub select_window: Box<dyn Fn(Option<u32>) + Send + Sync>,
+    /// Ends every session.
+    pub stop_streaming: Box<dyn Fn() + Send + Sync>,
+    /// The phone controls or the controller settings changed: tell connected phones.
+    pub controls_changed: Box<dyn Fn() + Send + Sync>,
+    pub controller_changed: Box<dyn Fn() + Send + Sync>,
+    /// The quality being streamed now, as a preset id.
+    pub current_preset: Box<dyn Fn() -> String + Send + Sync>,
 }
-const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+
+/// A signed-in client.
+#[derive(Clone)]
+pub struct Session {
+    pub id: u64,
+    pub device_id: String,
+    pub name: String,
+}
 
 struct Ui {
     tray: Mutex<isize>,
-    code_window: Mutex<isize>,
-    code: Mutex<Option<(String, String)>>,
     host: Arc<Host>,
     store: Arc<DpapiStore>,
     actions: UiActions,
+    sessions: Mutex<Vec<Session>>,
+    /// The code being shown, with the device asking.
+    code: Mutex<Option<(String, String)>>,
+    feedback_ok: Mutex<bool>,
+    driver_installed: Mutex<bool>,
+    /// Settings window size before the macro editor grew it.
+    settings_rect: Mutex<Option<(i32, i32, i32, i32)>>,
 }
 
 static UI: OnceLock<Ui> = OnceLock::new();
@@ -61,26 +87,49 @@ fn hwnd(v: isize) -> HWND {
     HWND(v as *mut _)
 }
 
-/// Called from any thread when a client starts pairing.
+fn post_to_tray(msg: u32) {
+    if let Some(ui) = UI.get() {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd(*ui.tray.lock().unwrap())), msg, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+// ---- Called from other threads ----
+
 pub fn show_code(device_name: &str, code: &str) {
     if let Some(ui) = UI.get() {
         *ui.code.lock().unwrap() = Some((device_name.to_string(), code.to_string()));
-        unsafe {
-            let _ = PostMessageW(Some(hwnd(*ui.tray.lock().unwrap())), WM_SHOW_CODE, WPARAM(0), LPARAM(0));
-        }
+        post_to_tray(WM_PAIRING);
     }
 }
 
 pub fn hide_code() {
     if let Some(ui) = UI.get() {
-        *ui.code.lock().unwrap() = None;
-        unsafe {
-            let _ = PostMessageW(Some(hwnd(*ui.tray.lock().unwrap())), WM_HIDE_CODE, WPARAM(0), LPARAM(0));
+        if ui.code.lock().unwrap().take().is_some() {
+            post_to_tray(WM_PAIRING_DONE);
         }
     }
 }
 
-fn dark_mode() -> bool {
+pub fn session_started(s: Session) {
+    if let Some(ui) = UI.get() {
+        ui.store.touch(&s.device_id);
+        ui.sessions.lock().unwrap().push(s);
+        post_to_tray(WM_REFRESH);
+    }
+}
+
+pub fn session_ended(id: u64) {
+    if let Some(ui) = UI.get() {
+        ui.sessions.lock().unwrap().retain(|s| s.id != id);
+        post_to_tray(WM_REFRESH);
+    }
+}
+
+// ---- Windows registry bits ----
+
+pub fn dark_mode() -> bool {
     let mut value = 1u32;
     let mut size = 4u32;
     let ok = unsafe {
@@ -96,6 +145,8 @@ fn dark_mode() -> bool {
     };
     ok.is_ok() && value == 0
 }
+
+const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
 fn starts_with_windows() -> bool {
     let mut size = 0u32;
@@ -114,118 +165,132 @@ fn set_start_with_windows(on: bool) {
     }
 }
 
+fn open_url(url: &str) {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return;
+    }
+    unsafe {
+        ShellExecuteW(None, w!("open"), &HSTRING::from(url), None, None, SW_SHOWNORMAL);
+    }
+}
+
+// ---- Hotkey ----
+
+fn register_hotkey() {
+    let Some(ui) = UI.get() else { return };
+    let window = hwnd(*ui.tray.lock().unwrap());
+    let s = settings::get();
+    unsafe {
+        let _ = UnregisterHotKey(Some(window), HOTKEY_ID);
+        if s.hotkey_enabled
+            && RegisterHotKey(Some(window), HOTKEY_ID, HOT_KEY_MODIFIERS(s.hotkey.mods as u32) | MOD_NOREPEAT, s.hotkey.vk as u32).is_err()
+        {
+            log::warn!("{} is taken by another app; the hotkey is off", settings::chord_text(s.hotkey));
+        }
+    }
+}
+
+// ---- The menu ----
+
+fn add(menu: HMENU, flags: MENU_ITEM_FLAGS, id: usize, text: &str) {
+    let t = wide(text);
+    unsafe {
+        let _ = AppendMenuW(menu, flags, id, PCWSTR(t.as_ptr()));
+    }
+}
+
+fn separator(menu: HMENU) {
+    unsafe {
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    }
+}
+
+fn display_label(index: usize, m: &crate::capture::Monitor) -> String {
+    format!("Display {}{}", index + 1, if m.primary { " (Main)" } else { "" })
+}
+
 fn show_menu(window: HWND) {
     let Some(ui) = UI.get() else { return };
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
-        let n = ui.host.signed_in_count();
-        let status = match n {
-            0 => "Beacon: waiting for Beam".to_string(),
-            1 => "Beacon: streaming to 1 device".to_string(),
-            n => format!("Beacon: streaming to {n} devices"),
-        };
-        let status_w = wide(&status);
-        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(status_w.as_ptr()));
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let check = if starts_with_windows() { MF_CHECKED } else { MF_UNCHECKED };
-        let _ = AppendMenuW(menu, MF_STRING | check, ID_START_WITH_WINDOWS, w!("Start with Windows"));
-        // Stream: the whole screen or one window, chosen here like Beacon for Mac's menu.
-        let windows = crate::windows_list::list();
-        let current = crate::state::get().window;
-        if let Ok(sub) = CreatePopupMenu() {
-            let check = if current.is_none() { MF_CHECKED } else { MF_UNCHECKED };
-            let _ = AppendMenuW(sub, MF_STRING | check, ID_WHOLE_SCREEN, w!("Whole screen"));
-            let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
-            for (i, win) in windows.iter().take(20).enumerate() {
-                let title: String = win.title.chars().take(48).collect();
-                let label = wide(&if win.app.is_empty() { title } else { format!("{} \u{00B7} {}", win.app, title) });
-                let check = if current == Some(win.id) { MF_CHECKED } else { MF_UNCHECKED };
-                let _ = AppendMenuW(sub, MF_STRING | check, ID_WINDOW_BASE + i, PCWSTR(label.as_ptr()));
-            }
-            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("Stream (Ctrl+Alt+Shift+B: front window)"));
+        // Status
+        let sessions = ui.sessions.lock().unwrap().clone();
+        let devices = ui.store.device_list();
+        let paired: Vec<_> = devices.iter().filter(|d| d.id != "harness-client").collect();
+        if !sessions.is_empty() {
+            let names: Vec<&str> = sessions.iter().map(|s| s.name.as_str()).collect();
+            add(menu, MF_STRING | MF_DISABLED, 0, &format!("\u{25CF}  Streaming to {}", if names.len() > 2 { format!("{} devices", names.len()) } else { names.join(" and ") }));
+            let preset = settings::preset_name(&(ui.actions.current_preset)());
+            let mode = if crate::state::get().window.is_some() { "  \u{00B7}  Window mode" } else { "" };
+            add(menu, MF_STRING | MF_DISABLED, 0, &format!("      {preset}{mode}"));
+            add(menu, MF_STRING, ID_STOP, "Stop Streaming");
+        } else if paired.is_empty() {
+            add(menu, MF_STRING | MF_DISABLED, 0, "No devices paired");
+        } else {
+            add(menu, MF_STRING | MF_DISABLED, 0, "\u{25CF}  Ready, waiting for iPhone");
         }
-        // Display: which screen to stream.
+        separator(menu);
+
+        // Streaming display
         let monitors = crate::capture::monitors();
         let chosen = crate::capture::selected_monitor().map(|m| m.name);
-        if let Ok(sub) = CreatePopupMenu() {
+        if monitors.is_empty() {
+            add(menu, MF_STRING | MF_DISABLED, 0, "No displays found");
+        } else {
+            add(menu, MF_STRING | MF_DISABLED, 0, "Streaming Display");
             for (i, m) in monitors.iter().enumerate() {
-                let label = wide(&format!("{} ({}x{}){}", m.name.trim_start_matches("\\\\.\\"), m.rect.2, m.rect.3, if m.primary { ", main" } else { "" }));
                 let check = if Some(&m.name) == chosen.as_ref() { MF_CHECKED } else { MF_UNCHECKED };
-                let _ = AppendMenuW(sub, MF_STRING | check, ID_DISPLAY_BASE + i, PCWSTR(label.as_ptr()));
+                add(menu, MF_STRING | check, ID_DISPLAY_BASE + i, &display_label(i, m));
             }
-            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("Display"));
         }
-        // Paired devices, each one forgettable.
-        let devices = ui.store.devices();
-        if let Ok(sub) = CreatePopupMenu() {
-            for (i, (_, name)) in devices.iter().enumerate() {
-                let label = wide(&format!("Forget {name}…"));
-                let _ = AppendMenuW(sub, MF_STRING, ID_DEVICE_BASE + i, PCWSTR(label.as_ptr()));
+        separator(menu);
+
+        // Stream mode
+        add(menu, MF_STRING | MF_DISABLED, 0, "Stream Mode");
+        add(menu, MF_STRING, ID_PICKER, "Beam a Specific Window\u{2026}");
+        separator(menu);
+
+        // Paired devices
+        add(menu, MF_STRING | MF_DISABLED, 0, "Paired Devices");
+        for (i, d) in paired.iter().enumerate() {
+            if let Ok(sub) = CreatePopupMenu() {
+                add(sub, MF_STRING, ID_UNPAIR_BASE + i, &format!("Unpair {}", d.name));
+                add(menu, MF_POPUP, sub.0 as usize, &d.name);
             }
-            if !devices.is_empty() {
-                let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
-            }
-            let forget_flags = if devices.is_empty() { MF_STRING | MF_GRAYED } else { MF_STRING };
-            let _ = AppendMenuW(sub, forget_flags, ID_FORGET, w!("Forget all…"));
-            let flags = if devices.is_empty() { MF_POPUP | MF_GRAYED } else { MF_POPUP };
-            let _ = AppendMenuW(menu, flags, sub.0 as usize, w!("Paired devices"));
         }
-        let _ = AppendMenuW(menu, MF_STRING, ID_EDIT_BUTTONS, w!("Edit phone buttons…"));
-        let _ = AppendMenuW(menu, MF_STRING, ID_LOG, w!("Open log"));
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("Quit"));
+        add(menu, MF_STRING, ID_PAIR, if paired.is_empty() { "Pair New Device\u{2026}" } else { "Pair Another Device\u{2026}" });
+        separator(menu);
+
+        add(menu, MF_STRING, ID_PREFERENCES, "Preferences\u{2026}");
+        add(menu, MF_STRING, ID_UPDATES, "Check for Updates\u{2026}");
+        add(menu, MF_STRING, ID_QUIT, "Quit Beacon");
+
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let _ = SetForegroundWindow(window);
         let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, Some(0), window, None);
         let _ = DestroyMenu(menu);
         match cmd.0 as usize {
-            ID_START_WITH_WINDOWS => set_start_with_windows(!starts_with_windows()),
-            ID_FORGET => {
-                let answer = MessageBoxW(
-                    Some(window),
-                    w!("Forget every paired iPhone, iPad and Apple TV? They will need a new code to connect."),
-                    w!("Beacon"),
-                    MB_YESNO | MB_ICONWARNING,
-                );
-                if answer == IDYES {
-                    for (device_id, _) in ui.store.devices() {
-                        (ui.actions.forget_device)(device_id);
-                    }
-                    log::info!("forgot every paired device from the menu");
-                }
-            }
-            ID_WHOLE_SCREEN => (ui.actions.select_window)(None),
-            id if (ID_WINDOW_BASE..ID_WINDOW_BASE + 20).contains(&id) => {
-                if let Some(win) = windows.get(id - ID_WINDOW_BASE) {
-                    (ui.actions.select_window)(Some(win.id));
-                }
-            }
-            ID_EDIT_BUTTONS => {
-                crate::controls::load(); // writes the file the first time
-                let path = wide(&crate::controls::path().display().to_string());
-                ShellExecuteW(None, w!("open"), w!("notepad.exe"), PCWSTR(path.as_ptr()), None, SW_SHOWNORMAL);
+            ID_STOP => (ui.actions.stop_streaming)(),
+            ID_PICKER => web::open(Page::Picker),
+            ID_PAIR => open_pairing(),
+            ID_PREFERENCES => web::open(Page::Settings),
+            ID_UPDATES => check_for_updates(),
+            ID_QUIT => {
+                remove_tray_icon(window);
+                std::process::exit(0);
             }
             id if (ID_DISPLAY_BASE..ID_DISPLAY_BASE + 50).contains(&id) => {
                 if let Some(m) = monitors.get(id - ID_DISPLAY_BASE) {
                     (ui.actions.select_display)(m.name.clone());
+                    push_settings_state(false);
                 }
             }
-            id if (ID_DEVICE_BASE..ID_DEVICE_BASE + 100).contains(&id) => {
-                if let Some((device_id, name)) = devices.get(id - ID_DEVICE_BASE) {
-                    let text = wide(&format!("Forget {name}? It will need a new code to connect."));
-                    if MessageBoxW(Some(window), PCWSTR(text.as_ptr()), w!("Beacon"), MB_YESNO | MB_ICONWARNING) == IDYES {
-                        (ui.actions.forget_device)(device_id.clone());
-                    }
+            id if (ID_UNPAIR_BASE..ID_UNPAIR_BASE + 100).contains(&id) => {
+                if let Some(d) = paired.get(id - ID_UNPAIR_BASE) {
+                    (ui.actions.forget_device)(d.id.clone());
+                    push_settings_state(false);
                 }
-            }
-            ID_LOG => {
-                let path = wide(&logging::data_dir().join("beacon.log").display().to_string());
-                ShellExecuteW(None, w!("open"), PCWSTR(path.as_ptr()), None, None, SW_SHOWNORMAL);
-            }
-            ID_QUIT => {
-                remove_tray_icon(window);
-                std::process::exit(0);
             }
             _ => {}
         }
@@ -239,88 +304,356 @@ fn remove_tray_icon(window: HWND) {
     }
 }
 
-fn open_code_window() {
+fn update_tray_tip() {
     let Some(ui) = UI.get() else { return };
-    let existing = *ui.code_window.lock().unwrap();
-    if existing != 0 {
+    let window = hwnd(*ui.tray.lock().unwrap());
+    let sessions = ui.sessions.lock().unwrap().clone();
+    let tip = match sessions.as_slice() {
+        [] => "Beacon".to_string(),
+        [one] => format!("Beacon: streaming to {}", one.name),
+        many => format!("Beacon: streaming to {} devices", many.len()),
+    };
+    let mut nid = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: window, uID: 1, uFlags: NIF_TIP, ..Default::default() };
+    for (i, c) in tip.encode_utf16().take(127).enumerate() {
+        nid.szTip[i] = c;
+    }
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &mut nid);
+    }
+}
+
+// ---- Updates ----
+
+fn version_tuple(v: &str) -> Vec<u32> {
+    v.split('.').map(|p| p.trim().parse().unwrap_or(0)).collect()
+}
+
+/// Asks beamscreen.app for the newest Beacon for Windows and offers it.
+fn check_for_updates() {
+    std::thread::spawn(|| {
+        let current = env!("CARGO_PKG_VERSION");
+        let result = crate::http::request("GET", "/beacon-windows/latest.json", &[("Accept", "application/json")], None);
+        let latest = result.ok().filter(|r| r.status == 200).and_then(|r| serde_json::from_slice::<Value>(&r.body).ok());
         unsafe {
-            let _ = InvalidateRect(Some(hwnd(existing)), None, true);
+            match latest {
+                Some(info) => {
+                    let version = info.get("version").and_then(|v| v.as_str()).unwrap_or(current).to_string();
+                    let url = info.get("url").and_then(|v| v.as_str()).unwrap_or("https://beamscreen.app").to_string();
+                    if version_tuple(&version) > version_tuple(current) {
+                        let text = HSTRING::from(format!("Beacon {version} is available. You have {current}.\n\nDownload it now?"));
+                        if MessageBoxW(None, &text, w!("Beacon"), MB_YESNO | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST) == IDYES {
+                            open_url(&url);
+                        }
+                    } else {
+                        let text = HSTRING::from(format!("Beacon {current} is the newest version."));
+                        MessageBoxW(None, &text, w!("You're up to date"), MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST);
+                    }
+                }
+                None => {
+                    MessageBoxW(
+                        None,
+                        w!("Beacon couldn't check for updates. Check your internet connection and try again."),
+                        w!("Beacon"),
+                        MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
+                    );
+                }
+            }
         }
+    });
+}
+
+// ---- Pages ----
+
+fn open_pairing() {
+    web::open(Page::Pairing);
+    push_pairing_state();
+}
+
+fn push_pairing_state() {
+    let Some(ui) = UI.get() else { return };
+    let code = ui.code.lock().unwrap().clone();
+    web::post(
+        Page::Pairing,
+        &json!({
+            "type": "pairing",
+            "code": code.as_ref().map(|c| c.1.clone()),
+            "device": code.as_ref().map(|c| c.0.clone()),
+            "computer": crate::discovery::computer_name(),
+        }),
+    );
+}
+
+fn capture_ready() -> bool {
+    windows::Graphics::Capture::GraphicsCaptureSession::IsSupported().unwrap_or(false)
+}
+
+fn key_names() -> Value {
+    let mut map = serde_json::Map::new();
+    for vk in 1u16..0xFF {
+        map.insert(vk.to_string(), Value::String(crate::keys::key_name(vk)));
+    }
+    Value::Object(map)
+}
+
+fn settings_state(controls_changed: bool) -> Value {
+    let Some(ui) = UI.get() else { return Value::Null };
+    let s = settings::get();
+    let monitors = crate::capture::monitors();
+    let chosen = crate::capture::selected_monitor();
+    let native_edge = chosen.as_ref().map(|m| m.rect.2.max(m.rect.3)).unwrap_or(1920);
+    let connected: Vec<String> = ui.sessions.lock().unwrap().iter().map(|s| s.device_id.clone()).collect();
+    let devices: Vec<Value> = ui
+        .store
+        .device_list()
+        .into_iter()
+        .filter(|d| d.id != "harness-client")
+        .map(|d| json!({ "id": d.id, "name": d.name, "lastSeen": d.last_seen, "connected": connected.contains(&d.id) }))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    let windows: Vec<Value> = crate::windows_list::list()
+        .into_iter()
+        .filter(|w| !w.title.is_empty() && seen.insert((w.app.clone(), w.title.clone())))
+        .map(|w| json!({ "app": w.app, "title": w.title }))
+        .collect();
+    let presets: Vec<Value> = settings::PRESETS.iter().map(|p| json!({ "id": p.0, "name": p.1, "width": p.2, "fps": p.3, "mbps": p.4 })).collect();
+    json!({
+        "type": "state",
+        "version": format!("Version {}", env!("CARGO_PKG_VERSION")),
+        "launchAtLogin": starts_with_windows(),
+        "hotkeyEnabled": s.hotkey_enabled,
+        "hotkeyText": settings::chord_text(s.hotkey),
+        "captureReady": capture_ready(),
+        "driverInstalled": *ui.driver_installed.lock().unwrap(),
+        "controllerEnabled": s.controller_enabled,
+        "controllerType": s.controller_type,
+        "displays": monitors.iter().enumerate().map(|(i, m)| json!({
+            "index": i,
+            "label": format!("{}  \u{00B7}  {}\u{00D7}{}", display_label(i, m), m.rect.2, m.rect.3),
+            "selected": chosen.as_ref().map(|c| c.name == m.name).unwrap_or(m.primary),
+        })).collect::<Vec<_>>(),
+        "defaultTarget": s.default_target,
+        "windows": windows,
+        "preferredPreset": s.preferred_preset,
+        "presets": presets,
+        "nativeEdge": native_edge,
+        "devices": devices,
+        "tailscale": crate::discovery::tailscale_addresses(),
+        "controls": crate::controls::get(),
+        "controlsChanged": controls_changed,
+        "keyNames": key_names(),
+    })
+}
+
+fn push_settings_state(controls_changed: bool) {
+    if web::is_open(Page::Settings) {
+        web::post(Page::Settings, &settings_state(controls_changed));
+    }
+}
+
+fn push_windows() {
+    let list: Vec<Value> = crate::windows_list::list().into_iter().map(|w| json!({ "id": w.id, "title": w.title, "app": w.app })).collect();
+    web::post(Page::Picker, &json!({ "type": "windows", "windows": list, "current": crate::state::get().window }));
+}
+
+fn page_hwnd(title: &str) -> HWND {
+    unsafe { FindWindowW(w!("BeaconWebWindow"), &HSTRING::from(title)).unwrap_or_default() }
+}
+
+/// The macro editor needs a bigger window than Settings; grow it while it is open.
+fn resize_settings(msg: &Value) {
+    let Some(ui) = UI.get() else { return };
+    let h = page_hwnd("Beacon Settings");
+    if h.is_invalid() {
         return;
     }
     unsafe {
-        let instance = GetModuleHandleW(None).unwrap_or_default();
-        let (w, h) = (420, 240);
-        let x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
-        let y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
-        if let Ok(win) = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            w!("BeaconCode"),
-            w!("Pair with Beam"),
-            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-            x,
-            y,
-            w,
-            h,
-            None,
-            None,
-            Some(instance.into()),
-            None,
-        ) {
-            *ui.code_window.lock().unwrap() = win.0 as isize;
-            let _ = SetForegroundWindow(win);
+        let mut rc = windows::Win32::Foundation::RECT::default();
+        let _ = GetWindowRect(h, &mut rc);
+        if msg.get("restore").and_then(|v| v.as_bool()) == Some(true) {
+            if let Some((x, y, w, hh)) = ui.settings_rect.lock().unwrap().take() {
+                let _ = SetWindowPos(h, None, x, y, w, hh, SWP_NOZORDER);
+            }
+            return;
         }
+        let scale = windows::Win32::UI::HiDpi::GetDpiForWindow(h) as f64 / 96.0;
+        let want_w = (msg.get("width").and_then(|v| v.as_f64()).unwrap_or(800.0) * scale) as i32;
+        let want_h = (msg.get("height").and_then(|v| v.as_f64()).unwrap_or(760.0) * scale) as i32;
+        let (w0, h0) = (rc.right - rc.left, rc.bottom - rc.top);
+        if w0 >= want_w && h0 >= want_h {
+            return;
+        }
+        ui.settings_rect.lock().unwrap().get_or_insert((rc.left, rc.top, w0, h0));
+        let (nw, nh) = (w0.max(want_w), h0.max(want_h));
+        let x = rc.left - (nw - w0) / 2;
+        let y = rc.top.min(rc.bottom - nh).max(0);
+        let _ = SetWindowPos(h, None, x.max(0), y, nw, nh, SWP_NOZORDER);
     }
 }
 
-fn close_code_window() {
+fn on_page_message(page: Page, msg: Value) {
     let Some(ui) = UI.get() else { return };
-    let mut slot = ui.code_window.lock().unwrap();
-    if *slot != 0 {
-        unsafe {
-            let _ = DestroyWindow(hwnd(*slot));
+    let cmd = msg.get("cmd").and_then(|c| c.as_str()).unwrap_or("");
+    let str_of = |k: &str| msg.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    match (page, cmd) {
+        (_, "openUrl") => open_url(&str_of("url")),
+        (_, "close") => web::close(page),
+
+        (Page::Settings, "loaded") => web::post(Page::Settings, &settings_state(true)),
+        (Page::Settings, "set") => {
+            let value = msg.get("value").cloned().unwrap_or(Value::Null);
+            match str_of("key").as_str() {
+                "launchAtLogin" => set_start_with_windows(value.as_bool().unwrap_or(false)),
+                "hotkeyEnabled" => {
+                    settings::update(|s| s.hotkey_enabled = value.as_bool().unwrap_or(true));
+                    register_hotkey();
+                }
+                "controllerEnabled" => {
+                    settings::update(|s| s.controller_enabled = value.as_bool().unwrap_or(true));
+                    (ui.actions.controller_changed)();
+                }
+                "controllerType" => {
+                    settings::update(|s| s.controller_type = value.as_str().unwrap_or("xbox360").to_string());
+                    (ui.actions.controller_changed)();
+                }
+                "display" => {
+                    let i = value.as_u64().unwrap_or(0) as usize;
+                    if let Some(m) = crate::capture::monitors().get(i) {
+                        (ui.actions.select_display)(m.name.clone());
+                    }
+                }
+                "defaultTarget" => {
+                    if let Ok(t) = serde_json::from_value::<DefaultTarget>(value) {
+                        settings::update(|s| s.default_target = t);
+                    }
+                }
+                "preferredPreset" => {
+                    settings::update(|s| s.preferred_preset = value.as_str().unwrap_or("auto").to_string());
+                }
+                _ => {}
+            }
+            push_settings_state(false);
         }
-        *slot = 0;
+        (Page::Settings, "recordHotkey") => {
+            if let Some(ui) = UI.get() {
+                let window = hwnd(*ui.tray.lock().unwrap());
+                // The current hotkey must not fire while choosing a new one.
+                unsafe {
+                    let _ = UnregisterHotKey(Some(window), HOTKEY_ID);
+                }
+            }
+            crate::keys::start(crate::keys::Recording::Chord {
+                needs_modifier: true,
+                done: Box::new(|chord| {
+                    if let Some(c) = chord {
+                        settings::update(|s| s.hotkey = c);
+                    }
+                    register_hotkey();
+                    web::post(Page::Settings, &json!({ "type": "hotkey", "text": settings::chord_text(settings::get().hotkey) }));
+                }),
+            });
+        }
+        (Page::Settings, "recordKey") => crate::keys::start(crate::keys::Recording::Chord {
+            needs_modifier: false,
+            done: Box::new(|chord| {
+                let (vk, mods) = chord.map(|c| (c.vk, c.mods)).unwrap_or((0, 0));
+                web::post(Page::Settings, &json!({ "type": "keyRecorded", "vk": vk, "mods": mods }));
+            }),
+        }),
+        (Page::Settings, "cancelRecording") => {
+            crate::keys::stop();
+            register_hotkey();
+        }
+        (Page::Settings, "macroRecord") => {
+            if msg.get("on").and_then(|v| v.as_bool()) == Some(true) {
+                crate::keys::start(crate::keys::Recording::Macro {
+                    event: Box::new(|e| {
+                        web::post(Page::Settings, &json!({ "type": "macroEvent", "vk": e.vk, "down": e.down, "mods": e.mods, "delayMs": e.delay_ms }));
+                    }),
+                    stopped: Box::new(|| web::post(Page::Settings, &json!({ "type": "macroStopped" }))),
+                });
+            } else {
+                crate::keys::stop();
+            }
+        }
+        (Page::Settings, "saveControls") => {
+            if let Some(store) = msg.get("store").cloned().and_then(|v| serde_json::from_value::<crate::controls::Store>(v).ok()) {
+                crate::controls::set(store);
+                (ui.actions.controls_changed)();
+            }
+        }
+        (Page::Settings, "unpair") => {
+            (ui.actions.forget_device)(str_of("id"));
+            push_settings_state(false);
+        }
+        (Page::Settings, "openLogs") => unsafe {
+            ShellExecuteW(None, w!("open"), &HSTRING::from(crate::logging::data_dir().as_os_str()), None, None, SW_SHOWNORMAL);
+        },
+        (Page::Settings, "resize") => resize_settings(&msg),
+        (Page::Settings, "feedback") => {
+            let message = str_of("message");
+            let email = str_of("email");
+            std::thread::spawn(move || {
+                let mut body = json!({ "message": message, "source": "windows" });
+                if !email.is_empty() {
+                    body["email"] = Value::String(email);
+                }
+                let mut headers = vec![("Content-Type", "application/json")];
+                let secret = option_env!("BEAM_FEEDBACK_SECRET").unwrap_or("");
+                if !secret.is_empty() {
+                    headers.push(("X-Beam-Secret", secret));
+                }
+                let ok = crate::http::request("POST", "/api/feedback", &headers, Some(body.to_string().as_bytes())).map(|r| r.status == 200).unwrap_or(false);
+                if let Some(ui) = UI.get() {
+                    *ui.feedback_ok.lock().unwrap() = ok;
+                }
+                post_to_tray(WM_FEEDBACK_DONE);
+            });
+        }
+
+        (Page::Pairing, "loaded") => push_pairing_state(),
+
+        (Page::Welcome, "loaded") => web::post(
+            Page::Welcome,
+            &json!({
+                "type": "welcome",
+                "captureReady": capture_ready(),
+                "driverInstalled": *ui.driver_installed.lock().unwrap(),
+                "computer": crate::discovery::computer_name(),
+            }),
+        ),
+        (Page::Welcome, "pairNow") => {
+            settings::update(|s| s.onboarding_done = true);
+            web::close(Page::Welcome);
+            open_pairing();
+        }
+        (Page::Welcome, "skip") => {
+            settings::update(|s| s.onboarding_done = true);
+            web::close(Page::Welcome);
+        }
+
+        (Page::Picker, "loaded") | (Page::Picker, "listWindows") => push_windows(),
+        (Page::Picker, "selectWindow") => {
+            let id = msg.get("id").and_then(|v| v.as_u64()).map(|v| v as u32);
+            (ui.actions.select_window)(id);
+            web::close(Page::Picker);
+        }
+        _ => {}
     }
 }
 
-fn paint_code(window: HWND) {
-    let Some(ui) = UI.get() else { return };
-    let (name, code) = ui.code.lock().unwrap().clone().unwrap_or_default();
-    let dark = dark_mode();
-    let (bg, fg, dim) = if dark { (0x00202020u32, 0x00FFFFFFu32, 0x00B0B0B0u32) } else { (0x00F3F3F3, 0x001A1A1A, 0x00606060) };
-    unsafe {
-        let mut ps = PAINTSTRUCT::default();
-        let dc = BeginPaint(window, &mut ps);
-        let mut rect = RECT::default();
-        let _ = GetClientRect(window, &mut rect);
-        let brush = CreateSolidBrush(COLORREF(bg));
-        FillRect(dc, &rect, brush);
-        let _ = DeleteObject(HGDIOBJ(brush.0));
-        SetBkMode(dc, TRANSPARENT);
-
-        let small = CreateFontW(20, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, Default::default(), Default::default(), Default::default(), Default::default(), Default::default(), w!("Segoe UI"));
-        let big = CreateFontW(64, 0, 0, 0, FW_SEMIBOLD.0 as i32, 0, 0, 0, Default::default(), Default::default(), Default::default(), Default::default(), Default::default(), w!("Segoe UI"));
-
-        let old = SelectObject(dc, HGDIOBJ(small.0));
-        SetTextColor(dc, COLORREF(dim));
-        let mut top = RECT { left: 16, top: 20, right: rect.right - 16, bottom: 60 };
-        let mut line = wide(&format!("Type this code on {name}"));
-        let len = line.len() - 1;
-        DrawTextW(dc, &mut line[..len], &mut top, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
-
-        SelectObject(dc, HGDIOBJ(big.0));
-        SetTextColor(dc, COLORREF(fg));
-        let spaced: String = if code.len() == 6 { format!("{} {}", &code[..3], &code[3..]) } else { code.clone() };
-        let mut digits = wide(&spaced);
-        let len = digits.len() - 1;
-        let mut mid = RECT { left: 0, top: 60, right: rect.right, bottom: rect.bottom - 30 };
-        DrawTextW(dc, &mut digits[..len], &mut mid, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
-
-        SelectObject(dc, old);
-        let _ = DeleteObject(HGDIOBJ(small.0));
-        let _ = DeleteObject(HGDIOBJ(big.0));
-        let _ = EndPaint(window, &ps);
+fn on_page_closed(page: Page) {
+    match page {
+        Page::Settings => {
+            crate::keys::stop();
+            register_hotkey();
+            if let Some(ui) = UI.get() {
+                ui.settings_rect.lock().unwrap().take();
+            }
+        }
+        Page::Welcome => {
+            settings::update(|s| s.onboarding_done = true);
+        }
+        _ => {}
     }
 }
 
@@ -342,85 +675,114 @@ unsafe extern "system" fn tray_proc(window: HWND, msg: u32, wparam: WPARAM, lpar
             }
             LRESULT(0)
         }
-        WM_SHOW_CODE => {
-            open_code_window();
+        WM_REFRESH => {
+            update_tray_tip();
+            push_settings_state(false);
             LRESULT(0)
         }
-        WM_HIDE_CODE => {
-            close_code_window();
+        WM_PAIRING => {
+            open_pairing();
             LRESULT(0)
         }
-        _ => DefWindowProcW(window, msg, wparam, lparam),
-    }
-}
-
-unsafe extern "system" fn code_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    match msg {
-        WM_PAINT => {
-            paint_code(window);
+        WM_PAIRING_DONE => {
+            // Paired or given up: the window has done its job.
+            web::close(Page::Pairing);
+            push_settings_state(false);
             LRESULT(0)
         }
-        WM_CLOSE => {
-            // Closing the window only hides it; pairing continues until the client gives up.
-            if let Some(ui) = UI.get() {
-                *ui.code_window.lock().unwrap() = 0;
+        WM_FEEDBACK_DONE => {
+            let ok = UI.get().map(|u| *u.feedback_ok.lock().unwrap()).unwrap_or(false);
+            web::post(Page::Settings, &json!({ "type": "feedbackResult", "ok": ok }));
+            LRESULT(0)
+        }
+        WM_OPEN_WELCOME => {
+            web::open(Page::Welcome);
+            LRESULT(0)
+        }
+        WM_OPEN_SETTINGS => {
+            if wparam.0 == 9 {
+                web::open(Page::Picker);
+            } else {
+                web::open(Page::Settings);
+                let tab = ["general", "controls", "display", "devices"].get(wparam.0).copied().unwrap_or("general");
+                web::post(Page::Settings, &json!({ "type": "tab", "tab": tab }));
             }
-            let _ = DestroyWindow(window);
             LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            web::theme_changed();
+            DefWindowProcW(window, msg, wparam, lparam)
         }
         _ => DefWindowProcW(window, msg, wparam, lparam),
     }
 }
 
-/// Creates the tray icon and runs the message loop. Does not return.
-pub fn run(host: Arc<Host>, store: Arc<DpapiStore>, actions: UiActions) -> ! {
-    unsafe {
-        let instance = GetModuleHandleW(None).unwrap_or_default();
-        let icon = LoadIconW(Some(instance.into()), PCWSTR(1 as _)).or_else(|_| LoadIconW(None, IDI_APPLICATION)).unwrap_or_default();
-        let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
-        let tray_class = WNDCLASSW { lpfnWndProc: Some(tray_proc), hInstance: instance.into(), lpszClassName: w!("BeaconTray"), ..Default::default() };
-        let code_class = WNDCLASSW { lpfnWndProc: Some(code_proc), hInstance: instance.into(), lpszClassName: w!("BeaconCode"), hCursor: cursor, hIcon: icon, ..Default::default() };
-        RegisterClassW(&tray_class);
-        RegisterClassW(&code_class);
-        let window = CreateWindowExW(Default::default(), w!("BeaconTray"), w!("Beacon"), WINDOW_STYLE(0), 0, 0, 0, 0, None, None, Some(instance.into()), None)
-            .expect("tray window");
-        let _ = UI.set(Ui { tray: Mutex::new(window.0 as isize), code_window: Mutex::new(0), code: Mutex::new(None), host, store, actions });
+/// Starts the UI thread: tray icon, hotkey and windows. Returns once the tray exists.
+pub fn start(host: Arc<Host>, store: Arc<DpapiStore>, actions: UiActions) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("beacon-ui".into())
+        .spawn(move || unsafe {
+            // WebView2 wants a single-threaded apartment on its thread.
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+            let instance = GetModuleHandleW(None).unwrap_or_default();
+            let icon = LoadIconW(Some(instance.into()), PCWSTR(1 as _)).or_else(|_| LoadIconW(None, IDI_APPLICATION)).unwrap_or_default();
+            let tray_class = WNDCLASSW { lpfnWndProc: Some(tray_proc), hInstance: instance.into(), lpszClassName: w!("BeaconTray"), ..Default::default() };
+            RegisterClassW(&tray_class);
+            web::register_class();
+            let window = CreateWindowExW(Default::default(), w!("BeaconTray"), w!("Beacon"), WINDOW_STYLE(0), 0, 0, 0, 0, None, None, Some(instance.into()), None)
+                .expect("tray window");
+            let driver = crate::gamepad::available();
+            let _ = UI.set(Ui {
+                tray: Mutex::new(window.0 as isize),
+                host,
+                store,
+                actions,
+                sessions: Mutex::new(vec![]),
+                code: Mutex::new(None),
+                feedback_ok: Mutex::new(false),
+                driver_installed: Mutex::new(driver),
+                settings_rect: Mutex::new(None),
+            });
+            web::set_handlers(on_page_message, on_page_closed);
 
-        let mut nid = NOTIFYICONDATAW {
-            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: window,
-            uID: 1,
-            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
-            uCallbackMessage: WM_TRAY,
-            hIcon: icon,
-            ..Default::default()
-        };
-        for (i, c) in "Beacon".encode_utf16().enumerate() {
-            nid.szTip[i] = c;
-        }
-        // The Mac's global hotkey has a Windows twin: Ctrl+Alt+Shift+B.
-        if windows::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey(
-            Some(window),
-            HOTKEY_ID,
-            windows::Win32::UI::Input::KeyboardAndMouse::MOD_CONTROL | windows::Win32::UI::Input::KeyboardAndMouse::MOD_ALT | windows::Win32::UI::Input::KeyboardAndMouse::MOD_SHIFT | windows::Win32::UI::Input::KeyboardAndMouse::MOD_NOREPEAT,
-            'B' as u32,
-        )
-        .is_err()
-        {
-            log::warn!("Ctrl+Alt+Shift+B is taken by another app; the hotkey is off");
-        }
-        if !Shell_NotifyIconW(NIM_ADD, &mut nid).as_bool() {
-            log::warn!("could not add the notification-area icon");
-        }
-        // A code that was requested before the loop started.
-        if UI.get().map_or(false, |u| u.code.lock().unwrap().is_some()) {
-            open_code_window();
-        }
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
-    std::process::exit(0)
+            let mut nid = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: window,
+                uID: 1,
+                uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+                uCallbackMessage: WM_TRAY,
+                hIcon: icon,
+                ..Default::default()
+            };
+            for (i, c) in "Beacon".encode_utf16().enumerate() {
+                nid.szTip[i] = c;
+            }
+            if !Shell_NotifyIconW(NIM_ADD, &mut nid).as_bool() {
+                log::warn!("could not add the notification-area icon");
+            }
+            register_hotkey();
+            let _ = tx.send(());
+            if !settings::get().onboarding_done {
+                let _ = PostMessageW(Some(window), WM_OPEN_WELCOME, WPARAM(0), LPARAM(0));
+            }
+            // A code requested before the loop started.
+            if UI.get().map_or(false, |u| u.code.lock().unwrap().is_some()) {
+                let _ = PostMessageW(Some(window), WM_PAIRING, WPARAM(0), LPARAM(0));
+            }
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            std::process::exit(0);
+        })
+        .expect("UI thread");
+    let _ = rx.recv();
+}
+
+/// Whether a host is set up (for code that runs before the UI).
+#[allow(dead_code)]
+pub fn host() -> Option<Arc<Host>> {
+    UI.get().map(|u| u.host.clone())
 }

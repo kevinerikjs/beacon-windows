@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Pair a New Device</title>
+<link rel="stylesheet" href="beacon.css">
+<style>
+  body { display: flex; flex-direction: column; align-items: center; padding: 28px; gap: 24px; text-align: center; }
+  .hero { display: flex; flex-direction: column; align-items: center; gap: 8px; }
+  .hero .art { color: var(--orange); display: flex; align-items: center; gap: 2px; }
+  .hero .art .icon { width: 44px; height: 44px; }
+  .hero .art .icon svg { stroke-width: 1.6; }
+  .hero .art .icon.small { width: 24px; height: 24px; }
+  .code { font: 700 48px/1 var(--mono); letter-spacing: 6px; }
+  .grow { flex: 1; }
+  .cancel { color: var(--secondary); }
+  .cancel:hover { color: var(--text); }
+  .spinner { width: 36px; height: 36px; margin: 16px; }
+  .from { font-size: 12px; color: var(--secondary); }
+</style>
+</head>
+<body>
+  <div class="hero">
+    <div class="art" id="art"></div>
+    <div class="title2">Pair Your iPhone</div>
+    <div class="callout secondary">Open Beam on your iPhone and enter the code shown below.</div>
+  </div>
+  <div id="body"></div>
+  <div class="grow"></div>
+  <button class="plain cancel" id="cancel">Cancel</button>
+<script src="icons.js"></script>
+<script src="beacon.js"></script>
+<script>
+"use strict";
+$("#art").innerHTML = icon("smartphone") + icon("arrow-right", "small");
+
+function show(code, device) {
+  if (code) {
+    $("#body").innerHTML = `<div style="display:flex;flex-direction:column;gap:12px;align-items:center">
+      <div class="code">${esc(code.slice(0, 3))} ${esc(code.slice(3))}</div>
+      <div class="caption">Enter this code in the Beam app${device ? ` on ${esc(device)}` : " on your iPhone"}.</div></div>`;
+  } else {
+    $("#body").innerHTML = `<div style="display:flex;flex-direction:column;align-items:center">
+      ${icon("loader-circle", "spinner")}
+      <div class="callout secondary">Waiting for iPhone to initiate pairing…</div>
+      <div class="caption" style="margin-top:14px;max-width:270px">In Beam, tap ${esc(window.pcName || "this PC")} on the home screen, or Pair Another Computer in Settings.</div></div>`;
+  }
+}
+
+beacon.on((msg) => {
+  if (msg.type === "pairing") {
+    window.pcName = msg.computer;
+    show(msg.code, msg.device);
+  }
+});
+$("#cancel").onclick = () => beacon.send("close");
+show(null);
+</script>
+</body>
+</html>

@@ -22,36 +22,42 @@ released, not packaged, not pushed.
 | Sound | system sound, PCM or AAC-LC, whichever Beam asks for | WASAPI loopback, Media Foundation AAC |
 | Input | taps, drags, scroll, keyboard, modifiers | SendInput. Beam's ⌘ is Ctrl, ⌃ is the Windows key, ⌥ is Alt; Beam shows "ctrl win alt" for a Windows computer |
 | Viewport lock | Beam's crop is honored for capture and input | |
-| Phone buttons | eight buttons, Beacon for Mac's Default layout to start | `%APPDATA%\Beacon\phone-buttons.json`, see below |
+| Phone controls | layouts of up to eight buttons (Default and Computer Use built in), macros recorded from the keyboard | Settings, Controls |
 | Controller | Beam's controller as a virtual Xbox 360 pad | ViGEmBus driver (needs install, x64/real PC) |
-| Tray | status, Start with Windows, Stream (whole screen or a window), Display, Paired devices (forget one or all), Edit phone buttons…, Open log, Quit | `Shell_NotifyIcon` |
-| Hotkey | Ctrl+Alt+Shift+B streams the front window, or goes back to the whole screen | `RegisterHotKey` |
+| Tray menu | Beacon for Mac's menu: status and Stop Streaming, Streaming Display, Beam a Specific Window…, Paired Devices (unpair, pair another), Preferences…, Check for Updates…, Quit | `Shell_NotifyIcon` |
+| Windows | Settings (General, Controls, Display, Devices), pairing code, first-run welcome, window picker with live previews, Send Feedback | HTML pages in WebView2, see below |
+| Hotkey | Ctrl+Alt+Shift+B (change it in Settings) streams the front window, or goes back to the whole screen | `RegisterHotKey` |
 | Platform | tells Beam it is `"windows"` (Phoros 1.8.0 `hostPlatform`) so Beam shows a PC icon and Windows key names | |
 
-Not verified yet (the ARM VM can't do them): ViGEmBus, hardware Media Foundation encoders and
-HEVC. These wait for a real GPU PC (BEAM-82/83).
+Not verified yet (the ARM VM can't do them): ViGEmBus (both pad types), hardware Media
+Foundation encoders and HEVC. These wait for a real GPU PC (BEAM-82/83).
 
-## Phone buttons
+## Windows and settings
 
-`%APPDATA%\Beacon\phone-buttons.json` holds up to eight buttons. The tray's "Edit phone
-buttons…" opens it in Notepad. Beam picks up changes on its next connection. Each button has a
-`label` and an SF Symbols `symbol` (the phone draws it), optional `"prominent": true`, and one
-action:
+Beacon's windows are HTML pages (`apps/beacon/ui/`) in Microsoft Edge WebView2, styled after
+Beacon for Mac's SwiftUI windows, light and dark. They are built into beacon.exe and served
+from `https://beacon.ui/`; nothing loads from the network. `web.rs` hosts them and passes
+messages between a page (`chrome.webview.postMessage`) and the app (`ui.rs`). WebView2 ships
+with Windows 11; `WebView2Loader.dll` must sit next to beacon.exe (`build.rs` puts it there,
+see `apps/beacon/assets/webview2/README.md`).
 
-```json
-{"label": "New Tab", "symbol": "plus.square", "keys": "ctrl+t"}
-{"label": "Play/Pause", "symbol": "playpause.fill", "media": "play_pause"}
-{"label": "Search", "symbol": "magnifyingglass", "text": true, "prompt": "Search for…"}
-{"label": "Hi", "symbol": "hand.wave", "steps": [{"keys": "win+r"}, {"wait_ms": 200}, {"text": "notepad"}, {"keys": "enter"}]}
-{"label": "Keyboard", "symbol": "keyboard", "mode": "keyboard"}
-{"label": "Right Click", "symbol": "cursorarrow.click.2", "mode": "click_right"}
-{"label": "Ctrl", "symbol": "control", "modifier": "ctrl"}
-```
+- **General**: launch at login, the global hotkey and its shortcut, screen capture and
+  controller driver status, Send Feedback, links, the AGPL notice.
+- **Controls**: the active layout (New, Duplicate, Rename, Delete), controller passthrough and
+  type (Xbox 360 or DualShock 4), each button's icon, label, large flag, order and action (key
+  or shortcut with a recorder, media key, macro, ask for text, live keyboard, click, modifier),
+  and the macro library with the macro editor (records keys with their timing, previews them
+  on a keyboard).
+- **Display**: the streamed display, where a stream starts (last used, full display or a
+  window found again by app and title) and the default quality.
+- **Devices**: paired devices with last-seen time, Unpair Selected, the Tailscale address.
 
-Keys: `ctrl alt shift win` plus a key (`a`, `f5`, `left`, `enter`, `esc`, `tab`, `space`,
-`backspace`, `delete`, `home`, `end`, `pageup`, `pagedown`). Media: `play_pause next previous
-volume_up volume_down mute`. Modes: `keyboard click_left click_right click`. Modifiers: `ctrl
-alt shift win`.
+Files in `%APPDATA%\Beacon`: `settings.json`, `phone-controls.json`, `paired-devices.json`
+(DPAPI-sealed), `beacon.log`. Starting Beacon again opens Settings in the running copy
+(`--settings=controls|display|devices`, `--picker`).
+
+Check for Updates reads `https://beamscreen.app/beacon-windows/latest.json`
+(`{"version": "1.0.0", "url": "https://…"}`), which is published with the first release.
 
 ## Layout
 

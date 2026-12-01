@@ -15,6 +15,20 @@ struct Entry {
     name: String,
     /// DPAPI blob, hex.
     sealed: String,
+    /// Unix seconds of the last sign-in (or the pairing).
+    #[serde(default)]
+    last_seen: u64,
+}
+
+/// A paired device as Settings lists it.
+pub struct Device {
+    pub id: String,
+    pub name: String,
+    pub last_seen: u64,
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -46,9 +60,18 @@ impl DpapiStore {
         self.file.lock().unwrap().devices.len()
     }
 
-    /// Paired devices as (id, name), oldest first.
-    pub fn devices(&self) -> Vec<(String, String)> {
-        self.file.lock().unwrap().devices.iter().map(|e| (e.id.clone(), e.name.clone())).collect()
+    /// Paired devices for Settings, oldest first.
+    pub fn device_list(&self) -> Vec<Device> {
+        self.file.lock().unwrap().devices.iter().map(|e| Device { id: e.id.clone(), name: e.name.clone(), last_seen: e.last_seen }).collect()
+    }
+
+    /// Records a sign-in.
+    pub fn touch(&self, id: &str) {
+        let mut f = self.file.lock().unwrap();
+        if let Some(e) = f.devices.iter_mut().find(|e| e.id == id) {
+            e.last_seen = now();
+            self.save(&f);
+        }
     }
 
     pub fn forget(&self, id: &str) {
@@ -101,7 +124,7 @@ impl PairingStore for DpapiStore {
         };
         let mut f = self.file.lock().unwrap();
         f.devices.retain(|e| e.id != device_id);
-        f.devices.push(Entry { id: device_id.into(), name: device_name.into(), sealed: hex::encode(sealed) });
+        f.devices.push(Entry { id: device_id.into(), name: device_name.into(), sealed: hex::encode(sealed), last_seen: now() });
         self.save(&f);
         log::info!("paired {device_name}");
     }

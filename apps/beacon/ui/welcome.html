@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Welcome to Beacon</title>
+<link rel="stylesheet" href="beacon.css">
+<style>
+  /* Beacon's brand palette, dark only, like the Mac's onboarding. */
+  :root {
+    color-scheme: dark;
+    --amber: #f59e0b; --orange: #f97316; --bg: #0a0a0b; --surface: #111114; --card: #1e1e24;
+    --border: #2a2a33; --text: #f0f0f2; --text2: #8888a0;
+  }
+  html, body { background: var(--bg); color: var(--text); }
+  body { position: relative; }
+  body::before {
+    content: ""; position: absolute; inset: 0; pointer-events: none;
+    background: radial-gradient(90% 70% at 50% 0%, rgba(245, 158, 11, 0.07), transparent 70%);
+  }
+  .step { position: absolute; inset: 0; display: flex; flex-direction: column; padding: 0 28px; transition: transform 0.4s ease, opacity 0.4s ease; }
+  .step.out-left { transform: translateX(-60px); opacity: 0; pointer-events: none; }
+  .step.out-right { transform: translateX(60px); opacity: 0; pointer-events: none; }
+  .head { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 12px; }
+  .head img { width: 72px; height: 72px; filter: drop-shadow(0 4px 16px rgba(245, 158, 11, 0.28)); }
+  .head h1 { margin: 0; font-size: 24px; font-weight: 700; }
+  .head p { margin: 0; font-size: 13.5px; color: var(--text2); line-height: 1.5; max-width: 440px; text-wrap: balance; }
+  .card { background: var(--surface); border: 0.5px solid var(--border); border-radius: 12px; }
+  .perm { display: flex; align-items: center; gap: 14px; padding: 14px; }
+  .perm.ok { border-color: rgba(245, 158, 11, 0.2); }
+  .tile { width: 40px; height: 40px; border-radius: 9px; background: var(--card); display: grid; place-content: center; color: var(--text2); flex: none; }
+  .perm.ok .tile { color: var(--amber); }
+  .tile .icon { width: 17px; height: 17px; }
+  .perm .t { font-size: 13px; font-weight: 600; display: flex; gap: 6px; align-items: center; }
+  .pill { font-size: 10px; font-weight: 500; color: var(--text2); background: var(--card); border-radius: 99px; padding: 2px 6px; }
+  .perm .d { font-size: 11.5px; color: var(--text2); line-height: 1.45; margin-top: 3px; }
+  .enabled { color: var(--amber); font-size: 11.5px; font-weight: 500; padding: 6px 11px; border-radius: 7px; background: rgba(245, 158, 11, 0.12); border: 0.5px solid rgba(245, 158, 11, 0.25); display: inline-flex; gap: 5px; align-items: center; white-space: nowrap; }
+  .enabled .icon { width: 10px; height: 10px; }
+  .ghost { font-size: 11.5px; font-weight: 500; color: rgba(240, 240, 242, 0.85); padding: 6px 11px; border-radius: 7px; background: var(--card); border: 0.5px solid var(--border); white-space: nowrap; }
+  .cta { height: 44px; border-radius: 10px; border: 0; width: 100%; display: flex; align-items: center; justify-content: center; gap: 7px;
+         font-size: 14.5px; font-weight: 600; color: #1a0e00; background: linear-gradient(90deg, var(--amber), var(--orange)); box-shadow: 0 3px 10px rgba(245, 158, 11, 0.35); }
+  .cta .icon { width: 13px; height: 13px; }
+  .cta .icon svg { stroke-width: 3; }
+  .cta:active { filter: brightness(0.95); }
+  .skip { color: var(--text2); font-size: 12px; background: none; border: 0; }
+  .steprow { display: flex; align-items: flex-start; gap: 14px; padding: 12px 16px; }
+  .steprow + .steprow { border-top: 0.5px solid var(--border); }
+  .circle { width: 32px; height: 32px; border-radius: 50%; background: rgba(245, 158, 11, 0.12); color: var(--amber); display: grid; place-content: center; flex: none; }
+  .circle .icon { width: 14px; height: 14px; }
+  .steprow .t { font-size: 12.5px; font-weight: 600; }
+  .steprow .d { font-size: 11.5px; color: var(--text2); line-height: 1.45; margin-top: 4px; }
+  .num { width: 18px; height: 18px; border-radius: 50%; background: var(--card); font: 700 10px var(--mono); color: rgba(136, 136, 160, 0.5); display: grid; place-content: center; flex: none; }
+  .store { margin-top: 6px; display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 500; color: rgba(240, 240, 242, 0.8); padding: 4px 9px; border-radius: 6px; background: var(--card); border: 0.5px solid var(--border); }
+  .store .icon { width: 10px; height: 10px; }
+  .note { display: flex; gap: 8px; align-items: center; font-size: 11px; color: var(--text2); padding: 14px 0 0; }
+  .note .icon { width: 11px; height: 11px; color: rgba(245, 158, 11, 0.7); }
+</style>
+</head>
+<body>
+  <section class="step" id="s1">
+    <div style="flex:1"></div>
+    <div class="head">
+      <img src="app-icon.png" alt="">
+      <h1>Welcome to Beacon</h1>
+      <p>Beacon streams this PC's screen and sound to Beam on your iPhone, iPad or Apple TV. Here is what it uses.</p>
+    </div>
+    <div style="height:28px"></div>
+    <div style="display:flex;flex-direction:column;gap:10px" id="perms"></div>
+    <div style="flex:1"></div>
+    <button class="cta" id="continue">Continue <span id="arrow1"></span></button>
+    <div style="height:32px"></div>
+  </section>
+
+  <section class="step out-right" id="s2">
+    <div class="head" style="padding:36px 0 20px;gap:10px">
+      <img src="app-icon.png" alt="" style="width:60px;height:60px">
+      <h1 style="font-size:22px">Connect Your iPhone</h1>
+      <p style="font-size:13px">Pair once. Beam reconnects automatically whenever you're on the same Wi&#8209;Fi.</p>
+    </div>
+    <div class="card" id="steps"></div>
+    <div class="note"><span id="shield"></span>New devices always require authorization. You control who can see your screen.</div>
+    <div style="flex:1"></div>
+    <button class="cta" id="pair">Pair My iPhone Now <span id="arrow2"></span></button>
+    <div style="display:flex;justify-content:center;padding:10px 0 28px"><button class="skip" id="skip">Skip for now</button></div>
+  </section>
+<script src="icons.js"></script>
+<script src="beacon.js"></script>
+<script>
+"use strict";
+$("#arrow1").outerHTML = icon("arrow-right");
+$("#arrow2").outerHTML = icon("arrow-right");
+$("#shield").outerHTML = icon("shield");
+
+function perm(ok, ic, title, badge, text, action) {
+  return `<div class="card perm${ok ? " ok" : ""}">
+    <div class="tile">${icon(ic)}</div>
+    <div style="flex:1;min-width:0"><div class="t">${esc(title)}${badge ? `<span class="pill">${esc(badge)}</span>` : ""}</div><div class="d">${esc(text)}</div></div>
+    ${ok ? `<span class="enabled">${icon("check")}Ready</span>` : action}</div>`;
+}
+
+function render(s) {
+  $("#perms").innerHTML =
+    perm(s.captureReady, "monitor", "Screen Capture", null, "Windows lets Beacon capture the screen and sound without a permission prompt. Nothing leaves this PC until a device you paired connects.", "") +
+    perm(s.firewallNote === false, "wifi", "Local Network", null, "Windows may ask once to let Beacon on your network. Allow it on private networks so Beam can find this PC.", `<span class="ghost">On first use</span>`) +
+    perm(s.driverInstalled, "gamepad-2", "Game Controller", "Optional", "Lets a controller connected to your iPhone play games on this PC. Needs the free ViGEmBus driver.", `<button class="ghost" id="driver">Get Driver</button>`);
+  $("#driver") && ($("#driver").onclick = () => beacon.send("openUrl", { url: "https://github.com/nefarius/ViGEmBus/releases/latest" }));
+  const steps = [
+    ["download", "Download Beam on your iPhone", "The free Beam app is available on the App Store.", true],
+    ["wifi", "Same Wi-Fi network", "Make sure your iPhone and this PC are on the same local network.", false],
+    ["smartphone", "Open Beam and tap your PC", `Beam finds Beacon by itself. Tap ${s.computer} to connect.`, false],
+    ["lock-open", "Enter the 6-digit code", "A code appears on this PC. Type it into Beam to pair.", false],
+  ];
+  $("#steps").innerHTML = steps.map(([ic, t, d, store], i) => `<div class="steprow">
+    <div class="circle">${icon(ic)}</div>
+    <div style="flex:1;min-width:0"><div class="t">${esc(t)}</div><div class="d">${esc(d)}</div>
+      ${store ? `<a class="store" href="https://apps.apple.com/us/app/beam-stream-your-screen/id6760154962">App Store ${icon("external-link")}</a>` : ""}</div>
+    <div class="num">${i + 1}</div></div>`).join("");
+}
+
+$("#continue").onclick = () => { $("#s1").classList.add("out-left"); $("#s2").classList.remove("out-right"); };
+$("#pair").onclick = () => beacon.send("pairNow");
+$("#skip").onclick = () => beacon.send("skip");
+beacon.on((msg) => { if (msg.type === "welcome") render(msg); });
+render({ captureReady: true, driverInstalled: false, computer: "this PC" });
+</script>
+</body>
+</html>

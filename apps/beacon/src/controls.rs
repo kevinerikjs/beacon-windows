@@ -1,204 +1,286 @@
-//! The phone's button bar. Kept in %APPDATA%\Beacon\phone-buttons.json, written with
-//! Beacon for Mac's Default layout the first time; edit it from the tray ("Edit phone
-//! buttons…") and the phone picks it up on its next connection. Up to eight buttons.
-//!
-//! A button is one of:
-//!   {"label","symbol","keys":"ctrl+shift+t"}        a key or shortcut (tap)
-//!   {"label","symbol","media":"play_pause"}          play_pause next previous volume_up volume_down mute
-//!   {"label","symbol","text":true,"prompt":"Say…"}   asks for text, types it, presses Enter
-//!   {"label","symbol","steps":[{"keys":"home"},{"wait_ms":50},{"text":"hi"}]}   a macro
-//!   {"label","symbol","mode":"keyboard"}             the live keyboard
-//!   {"label","symbol","mode":"click_left"|"click_right"|"click"}   click modes
-//!   {"label","symbol","modifier":"ctrl"|"alt"|"shift"|"win"}       a sticky modifier
-//! "prominent": true draws the button larger. Symbols are SF Symbols names (the phone draws them).
+//! Phone controls: layouts of up to eight buttons and the macro library, like Beacon for
+//! Mac's Controls settings. Kept in %APPDATA%\Beacon\phone-controls.json and edited in the
+//! Settings window. The phone shows the active layout; button IDs are stable UUIDs.
 
 use beacon_host_core::phoros_wire::message::ControlButton;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
 use std::sync::Mutex;
-use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct Step {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub keys: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wait_ms: Option<u64>,
+/// What a button does.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum Action {
+    /// A key or shortcut. `mods`: settings::MOD_* bits.
+    Key { vk: u16, mods: u8 },
+    /// play_pause next previous volume_up volume_down mute
+    Media { kind: String },
+    Macro { id: String },
+    /// Asks for text on the phone, types it, then presses Enter if `send_return`.
+    #[serde(rename_all = "camelCase")]
+    Text { prompt: String, send_return: bool },
+    Keyboard,
+    /// "choose" (the phone shows a left/right switch), "left" or "right".
+    Click { button: String },
+    /// "ctrl", "win", "alt" or "shift": a sticky modifier for the phone's keys.
+    Modifier { key: String },
+    None,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Button {
-    pub label: String,
+    pub id: String,
     pub symbol: String,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub label: String,
+    #[serde(default)]
     pub prominent: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub keys: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub media: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub text: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub steps: Vec<Step>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub modifier: Option<String>,
+    pub action: Action,
 }
 
-#[derive(Default, Serialize, Deserialize)]
-struct File {
-    buttons: Vec<Button>,
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Layout {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub built_in: bool,
+    pub buttons: Vec<Button>,
 }
 
-fn b(label: &str, symbol: &str) -> Button {
-    Button { label: label.into(), symbol: symbol.into(), ..Default::default() }
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MacroStep {
+    pub vk: u16,
+    pub down: bool,
+    #[serde(default)]
+    pub mods: u8,
+    /// Wait before this step.
+    #[serde(default)]
+    pub delay_ms: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Macro {
+    pub id: String,
+    pub name: String,
+    pub steps: Vec<MacroStep>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Store {
+    pub layouts: Vec<Layout>,
+    pub active_layout_id: String,
+    #[serde(default)]
+    pub macros: Vec<Macro>,
+}
+
+pub const MAX_BUTTONS: usize = 8;
+
+const DEFAULT_ID: &str = "6f1d3c2a-5b0e-4f7a-9c41-0d2b8e6a1f01";
+const COMPUTER_USE_ID: &str = "6f1d3c2a-5b0e-4f7a-9c41-0d2b8e6a1f02";
+
+fn b(id: &str, symbol: &str, label: &str, prominent: bool, action: Action) -> Button {
+    Button { id: id.into(), symbol: symbol.into(), label: label.into(), prominent, action }
 }
 
 /// Beacon for Mac's Default layout.
-pub fn default_buttons() -> Vec<Button> {
-    vec![
-        Button { mode: Some("click_left".into()), ..b("Left Click", "cursorarrow.click") },
-        Button { keys: Some("left".into()), ..b("Seek Back", "arrow.counterclockwise") },
-        Button { media: Some("previous".into()), ..b("Previous", "backward.fill") },
-        Button { media: Some("play_pause".into()), prominent: true, ..b("Play/Pause", "playpause.fill") },
-        Button { media: Some("next".into()), ..b("Next", "forward.fill") },
-        Button { keys: Some("right".into()), ..b("Seek Forward", "arrow.clockwise") },
-        Button { mode: Some("keyboard".into()), ..b("Keyboard", "keyboard") },
-        Button { mode: Some("click_right".into()), ..b("Right Click", "cursorarrow.click.2") },
-    ]
+fn default_layout() -> Layout {
+    let key = |vk| Action::Key { vk, mods: 0 };
+    let media = |k: &str| Action::Media { kind: k.into() };
+    Layout {
+        id: DEFAULT_ID.into(),
+        name: "Default".into(),
+        built_in: true,
+        buttons: vec![
+            b("d0000000-0000-4000-8000-000000000001", "cursorarrow.click", "Left Click", false, Action::Click { button: "left".into() }),
+            b("d0000000-0000-4000-8000-000000000002", "arrow.counterclockwise", "Seek Back", false, key(0x25)),
+            b("d0000000-0000-4000-8000-000000000003", "backward.fill", "Previous", false, media("previous")),
+            b("d0000000-0000-4000-8000-000000000004", "playpause.fill", "Play/Pause", true, media("play_pause")),
+            b("d0000000-0000-4000-8000-000000000005", "forward.fill", "Next", false, media("next")),
+            b("d0000000-0000-4000-8000-000000000006", "arrow.clockwise", "Seek Forward", false, key(0x27)),
+            b("d0000000-0000-4000-8000-000000000007", "keyboard", "Keyboard", false, Action::Keyboard),
+            b("d0000000-0000-4000-8000-000000000008", "cursorarrow.click.2", "Right Click", false, Action::Click { button: "right".into() }),
+        ],
+    }
 }
 
-pub fn path() -> PathBuf {
-    crate::logging::data_dir().join("phone-buttons.json")
+/// Beacon for Mac's Computer Use layout, with the PC's modifier keys.
+fn computer_use_layout() -> Layout {
+    let m = |k: &str| Action::Modifier { key: k.into() };
+    Layout {
+        id: COMPUTER_USE_ID.into(),
+        name: "Computer Use".into(),
+        built_in: true,
+        buttons: vec![
+            b("c0000000-0000-4000-8000-000000000001", "cursorarrow.click", "Left Click", false, Action::Click { button: "left".into() }),
+            b("c0000000-0000-4000-8000-000000000002", "control", "Ctrl", false, m("ctrl")),
+            b("c0000000-0000-4000-8000-000000000003", "squareshape.split.2x2", "Win", false, m("win")),
+            b("c0000000-0000-4000-8000-000000000004", "option", "Alt", false, m("alt")),
+            b("c0000000-0000-4000-8000-000000000005", "shift", "Shift", false, m("shift")),
+            b("c0000000-0000-4000-8000-000000000006", "keyboard", "Keyboard", true, Action::Keyboard),
+            b("c0000000-0000-4000-8000-000000000007", "cursorarrow.click.2", "Right Click", false, Action::Click { button: "right".into() }),
+        ],
+    }
 }
 
-static BUTTONS: Mutex<Vec<Button>> = Mutex::new(Vec::new());
+fn built_in() -> Vec<Layout> {
+    vec![default_layout(), computer_use_layout()]
+}
 
-/// Reads phone-buttons.json (writing the default the first time). Returns whether it changed.
-pub fn load() -> bool {
-    let p = path();
-    let buttons = match std::fs::read(&p).ok().and_then(|bytes| serde_json::from_slice::<File>(crate::logging::strip_bom(&bytes)).ok()) {
-        Some(f) if !f.buttons.is_empty() => f.buttons.into_iter().take(8).collect(),
-        Some(_) => default_buttons(),
-        None => {
-            if !p.exists() {
-                let file = File { buttons: default_buttons() };
-                let _ = std::fs::write(&p, serde_json::to_vec_pretty(&file).unwrap_or_default());
-            } else {
-                log::warn!("phone-buttons.json could not be read; using the default buttons");
+/// A random UUID (version 4).
+pub fn new_id() -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::fill(&mut bytes).is_err() {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        bytes = t.to_le_bytes();
+    }
+    bytes[6] = (bytes[6] & 0x0F) | 0x40;
+    bytes[8] = (bytes[8] & 0x3F) | 0x80;
+    let h = hex::encode(bytes);
+    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+}
+
+fn path() -> std::path::PathBuf {
+    crate::logging::data_dir().join("phone-controls.json")
+}
+
+static STORE: Mutex<Option<Store>> = Mutex::new(None);
+
+fn load() -> Store {
+    let saved: Option<Store> = std::fs::read(path()).ok().and_then(|b| serde_json::from_slice(crate::logging::strip_bom(&b)).ok());
+    match saved {
+        Some(mut s) if !s.layouts.is_empty() => {
+            // Built-in layouts follow the app: refresh them, keep custom ones.
+            for fresh in built_in() {
+                match s.layouts.iter_mut().find(|l| l.id == fresh.id) {
+                    Some(l) => *l = fresh,
+                    None => {
+                        let at = s.layouts.iter().take_while(|l| l.built_in).count();
+                        s.layouts.insert(at, fresh);
+                    }
+                }
             }
-            default_buttons()
+            if !s.layouts.iter().any(|l| l.id == s.active_layout_id) {
+                s.active_layout_id = s.layouts[0].id.clone();
+            }
+            s
         }
-    };
-    let mut current = BUTTONS.lock().unwrap();
-    let changed = serde_json::to_string(&*current).ok() != serde_json::to_string(&buttons).ok();
-    *current = buttons;
-    changed
+        _ => Store { layouts: built_in(), active_layout_id: DEFAULT_ID.into(), macros: vec![] },
+    }
 }
 
-/// The bar as the phone gets it. IDs are the button's position.
+pub fn get() -> Store {
+    let mut s = STORE.lock().unwrap();
+    if s.is_none() {
+        *s = Some(load());
+    }
+    s.clone().unwrap()
+}
+
+/// Replaces the whole store (the Settings window edits a copy and sends it back), after
+/// checking it: built-in layouts can't change, every layout keeps 1 to 8 buttons and at
+/// most one large button, and the active layout exists.
+pub fn set(mut next: Store) {
+    let fresh = built_in();
+    next.layouts.retain(|l| !l.built_in || fresh.iter().any(|f| f.id == l.id));
+    for (i, f) in fresh.iter().enumerate() {
+        match next.layouts.iter_mut().find(|l| l.id == f.id) {
+            Some(l) => *l = f.clone(),
+            None => next.layouts.insert(i.min(next.layouts.len()), f.clone()),
+        }
+    }
+    for l in next.layouts.iter_mut() {
+        l.buttons.truncate(MAX_BUTTONS);
+        if l.buttons.is_empty() {
+            l.buttons.push(blank_button());
+        }
+        let mut seen_large = false;
+        for btn in l.buttons.iter_mut() {
+            if btn.prominent {
+                if seen_large {
+                    btn.prominent = false;
+                }
+                seen_large = true;
+            }
+        }
+        if l.name.trim().is_empty() {
+            l.name = "Untitled Layout".into();
+        }
+    }
+    if !next.layouts.iter().any(|l| l.id == next.active_layout_id) {
+        next.active_layout_id = next.layouts[0].id.clone();
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(&next) {
+        let tmp = path().with_extension("tmp");
+        if std::fs::write(&tmp, bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, path());
+        }
+    }
+    *STORE.lock().unwrap() = Some(next);
+}
+
+pub fn blank_button() -> Button {
+    Button { id: new_id(), symbol: "square.grid.2x2".into(), label: "Button".into(), prominent: false, action: Action::Key { vk: 0x20, mods: 0 } }
+}
+
+pub fn active_layout() -> Layout {
+    let s = get();
+    s.layouts.iter().find(|l| l.id == s.active_layout_id).cloned().unwrap_or_else(default_layout)
+}
+
+/// The bar as the phone gets it.
 pub fn wire() -> Vec<ControlButton> {
-    BUTTONS
-        .lock()
-        .unwrap()
+    active_layout()
+        .buttons
         .iter()
-        .enumerate()
-        .map(|(i, btn)| {
-            let mode = if btn.text {
-                "text".to_string()
-            } else if btn.modifier.is_some() {
-                "modifier".to_string()
-            } else {
-                btn.mode.clone().unwrap_or_else(|| "tap".into())
+        .map(|btn| {
+            let (mode, modifier, prompt) = match &btn.action {
+                Action::Text { prompt, .. } => ("text", None, Some(prompt.clone()).filter(|p| !p.is_empty())),
+                Action::Keyboard => ("keyboard", None, None),
+                Action::Click { button } => (
+                    match button.as_str() {
+                        "left" => "click_left",
+                        "right" => "click_right",
+                        _ => "click",
+                    },
+                    None,
+                    None,
+                ),
+                // Beam names modifiers the Mac way; Beacon for Windows reads cmd as Ctrl,
+                // ctrl as the Windows key and alt as Alt.
+                Action::Modifier { key } => (
+                    "modifier",
+                    Some(
+                        match key.as_str() {
+                            "ctrl" => "cmd",
+                            "win" => "ctrl",
+                            other => other,
+                        }
+                        .to_string(),
+                    ),
+                    None,
+                ),
+                _ => ("tap", None, None),
             };
-            // Beam names modifiers the Mac way; Beacon for Windows maps cmd to Ctrl,
-            // ctrl to the Windows key and alt to Alt.
-            let modifier = btn.modifier.as_deref().map(|m| match m {
-                "ctrl" => "cmd",
-                "win" => "ctrl",
-                other => other,
-            }.to_string());
             ControlButton {
-                id: format!("win.{i}"),
+                id: btn.id.clone(),
                 symbol: btn.symbol.clone(),
                 label: btn.label.clone(),
                 prominent: btn.prominent.then_some(true),
-                prompts_for_text: btn.text.then_some(true),
-                text_prompt: btn.prompt.clone(),
-                mode: Some(mode),
+                prompts_for_text: matches!(btn.action, Action::Text { .. }).then_some(true),
+                text_prompt: prompt,
+                mode: Some(mode.to_string()),
                 modifier,
             }
         })
         .collect()
 }
 
-/// Parses "ctrl+shift+t", "win+d", "alt+f4", "f5", "left", "enter", "a".
-pub fn parse_chord(s: &str) -> Option<(Vec<VIRTUAL_KEY>, VIRTUAL_KEY)> {
-    let parts: Vec<String> = s.split('+').map(|p| p.trim().to_lowercase()).filter(|p| !p.is_empty()).collect();
-    let (last, mods) = parts.split_last()?;
-    let mut modifiers = vec![];
-    for m in mods {
-        modifiers.push(match m.as_str() {
-            "ctrl" | "control" | "cmd" => VK_CONTROL,
-            "alt" | "option" => VK_MENU,
-            "shift" => VK_SHIFT,
-            "win" | "windows" | "super" => VK_LWIN,
-            _ => return None,
-        });
-    }
-    let key = match last.as_str() {
-        "left" => VK_LEFT,
-        "right" => VK_RIGHT,
-        "up" => VK_UP,
-        "down" => VK_DOWN,
-        "enter" | "return" => VK_RETURN,
-        "esc" | "escape" => VK_ESCAPE,
-        "tab" => VK_TAB,
-        "space" => VK_SPACE,
-        "backspace" => VK_BACK,
-        "delete" | "del" => VK_DELETE,
-        "home" => VK_HOME,
-        "end" => VK_END,
-        "pageup" => VK_PRIOR,
-        "pagedown" => VK_NEXT,
-        f if f.len() >= 2 && f.starts_with('f') && f[1..].chars().all(|c| c.is_ascii_digit()) => {
-            let n: u16 = f[1..].parse().ok()?;
-            if !(1..=24).contains(&n) {
-                return None;
-            }
-            VIRTUAL_KEY(VK_F1.0 + n - 1)
-        }
-        one if one.chars().count() == 1 => {
-            let scan = unsafe { VkKeyScanW(one.chars().next()? as u16) };
-            if scan == -1 {
-                return None;
-            }
-            VIRTUAL_KEY((scan & 0xFF) as u16)
-        }
-        _ => return None,
-    };
-    Some((modifiers, key))
-}
-
-pub fn media_key(name: &str) -> Option<VIRTUAL_KEY> {
-    Some(match name {
-        "play_pause" => VK_MEDIA_PLAY_PAUSE,
-        "next" => VK_MEDIA_NEXT_TRACK,
-        "previous" => VK_MEDIA_PREV_TRACK,
-        "volume_up" => VK_VOLUME_UP,
-        "volume_down" => VK_VOLUME_DOWN,
-        "mute" => VK_VOLUME_MUTE,
-        _ => return None,
-    })
-}
-
-/// The button a `controlID` names, if it is one of ours.
+/// The button a `controlID` names in the active layout.
 pub fn button(control_id: &str) -> Option<Button> {
-    let i: usize = control_id.strip_prefix("win.")?.parse().ok()?;
-    BUTTONS.lock().unwrap().get(i).cloned()
+    active_layout().buttons.into_iter().find(|b| b.id == control_id)
+}
+
+pub fn macro_by_id(id: &str) -> Option<Macro> {
+    get().macros.into_iter().find(|m| m.id == id)
 }
