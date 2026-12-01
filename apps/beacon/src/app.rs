@@ -18,6 +18,7 @@ struct App {
     latest: Arc<Latest>,
     capture: Mutex<Option<capture::Capture>>,
     me: std::sync::OnceLock<std::sync::Weak<App>>,
+    gamepad: crate::gamepad::Gamepad,
 }
 
 impl App {
@@ -155,7 +156,9 @@ impl HostDelegate for App {
         }
     }
 
-    fn controller(&self, _s: SessionId, _attached: bool, _r: &ControllerReport) {}
+    fn controller(&self, _s: SessionId, attached: bool, r: &ControllerReport) {
+        self.gamepad.report(attached, r);
+    }
 
     fn keyframe_needed(&self) {
         self.video.keyframe.store(true, Ordering::SeqCst);
@@ -189,6 +192,8 @@ pub fn run() {
         remote_hosts: discovery::tailscale_addresses(),
         supports_pointer: true,
         supports_window_selection: true,
+        // Only with ViGEmBus installed (it needs x64 Windows).
+        supports_controller_input: crate::gamepad::available(),
         supports_audio_toggle: true,
         controls: crate::controls::default_layout(),
         maximum_video_dimension: Some(w.max(h) as u32),
@@ -204,6 +209,7 @@ pub fn run() {
         latest: latest.clone(),
         capture: Mutex::new(None),
         me: std::sync::OnceLock::new(),
+        gamepad: crate::gamepad::Gamepad::new(),
     });
     let _ = app.me.set(Arc::downgrade(&app));
     let host = Host::new(caps, store.clone(), app.clone());

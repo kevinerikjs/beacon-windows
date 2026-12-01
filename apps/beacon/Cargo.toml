@@ -29,6 +29,7 @@ hex = "0.4"
 phoros-core = { path = "../../../phoros/Core/phoros-core", features = ["rust-crypto"] }
 openh264 = { version = "0.9", optional = true }
 mdns-sd = "0.22"
+vigem-client = "0.1"
 if-addrs = "0.13"
 windows = { version = "0.61", features = [
   "Foundation",

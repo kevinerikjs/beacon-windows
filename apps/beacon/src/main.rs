@@ -14,6 +14,8 @@ mod controls;
 #[cfg(windows)]
 mod discovery;
 #[cfg(windows)]
+mod gamepad;
+#[cfg(windows)]
 mod input;
 #[cfg(windows)]
 mod logging;
