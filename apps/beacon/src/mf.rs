@@ -48,9 +48,9 @@ fn pack(a: u32, b: u32) -> u64 {
     ((a as u64) << 32) | b as u64
 }
 
-fn find(hardware: bool) -> windows::core::Result<Option<(IMFTransform, String)>> {
+fn find(hardware: bool, hevc: bool) -> windows::core::Result<Option<(IMFTransform, String)>> {
     let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
-    let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
+    let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: if hevc { MFVideoFormat_HEVC } else { MFVideoFormat_H264 } };
     let flags = if hardware { MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER } else { MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER };
     let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
     let mut count = 0u32;
@@ -85,11 +85,19 @@ fn set_codec(codec: &ICodecAPI, key: &GUID, value: VARIANT) {
 }
 
 impl MfEncoder {
-    pub fn new(width: u32, height: u32, fps: u32, bitrate: u32) -> windows::core::Result<Self> {
+    /// Whether this PC has a hardware HEVC encoder (software HEVC is not offered).
+    pub fn hevc_available() -> bool {
         startup();
-        let (transform, name, hardware) = match find(true)? {
+        matches!(find(true, true), Ok(Some(_)))
+    }
+
+    pub fn new(width: u32, height: u32, fps: u32, bitrate: u32, hevc: bool) -> windows::core::Result<Self> {
+        startup();
+        let found = if hevc { find(true, true)? } else { find(true, false)? };
+        let (transform, name, hardware) = match found {
             Some((t, n)) => (t, n, true),
-            None => match find(false)? {
+            None if hevc => return Err(windows::core::Error::new(MF_E_TOPO_CODEC_NOT_FOUND, "no hardware HEVC encoder")),
+            None => match find(false, false)? {
                 Some((t, n)) => (t, n, false),
                 None => return Err(windows::core::Error::new(MF_E_TOPO_CODEC_NOT_FOUND, "no H.264 encoder")),
             },
@@ -114,12 +122,12 @@ impl MfEncoder {
 
             let out = MFCreateMediaType()?;
             out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            out.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+            out.SetGUID(&MF_MT_SUBTYPE, if hevc { &MFVideoFormat_HEVC } else { &MFVideoFormat_H264 })?;
             out.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
             out.SetUINT64(&MF_MT_FRAME_SIZE, pack(width, height))?;
             out.SetUINT64(&MF_MT_FRAME_RATE, pack(fps, 1))?;
             out.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+            out.SetUINT32(&MF_MT_MPEG2_PROFILE, if hevc { eAVEncH265VProfile_Main_420_8.0 as u32 } else { eAVEncH264VProfile_High.0 as u32 })?;
             transform.SetOutputType(0, &out, 0)?;
 
             let inp = MFCreateMediaType()?;

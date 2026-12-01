@@ -62,6 +62,40 @@ fn type_text(text: &str) {
 
 /// Beam's key row labels these Ctrl, Alt, Win and Shift for a Windows host (hostPlatform):
 /// ⌘ is Ctrl, ⌥ is Alt, ⌃ is the Windows key.
+/// A tap on one of the phone buttons (phone-buttons.json). Keyboard, click and modifier
+/// buttons work on the phone and never arrive here.
+fn run_button(button: &crate::controls::Button, typed: Option<&str>) {
+    use crate::controls::{media_key, parse_chord};
+    if button.text {
+        if let Some(t) = typed {
+            type_text(t);
+            tap(VK_RETURN);
+        }
+        return;
+    }
+    if let Some(keys) = &button.keys {
+        if let Some((mods, key)) = parse_chord(keys) {
+            chord(&mods, key);
+        }
+        return;
+    }
+    if let Some(vk) = button.media.as_deref().and_then(media_key) {
+        tap(vk);
+        return;
+    }
+    for step in &button.steps {
+        if let Some((mods, key)) = step.keys.as_deref().and_then(parse_chord) {
+            chord(&mods, key);
+        }
+        if let Some(t) = &step.text {
+            type_text(t);
+        }
+        if let Some(ms) = step.wait_ms {
+            std::thread::sleep(std::time::Duration::from_millis(ms.min(5000)));
+        }
+    }
+}
+
 fn modifier_keys(mask: u64) -> Vec<VIRTUAL_KEY> {
     let mut v = vec![];
     if mask & CMD != 0 {
@@ -159,8 +193,8 @@ pub fn media_key(msg: &ControlMessage) {
     // `controlID` names a button this host advertised and takes precedence over `key`.
     // An ID we don't know (another host's layout, a test tool) is ignored.
     if let Some(id) = p.get("controlID").and_then(Value::as_str) {
-        if let Some(vk) = crate::controls::key_for(id) {
-            tap(vk);
+        if let Some(button) = crate::controls::button(id) {
+            run_button(&button, p.get("text").and_then(Value::as_str));
         }
         return;
     }

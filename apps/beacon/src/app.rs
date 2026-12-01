@@ -206,9 +206,10 @@ pub fn run() {
         // Only with ViGEmBus installed (it needs x64 Windows).
         supports_controller_input: crate::gamepad::available(),
         supports_audio_toggle: true,
-        controls: crate::controls::default_layout(),
+        controls: { crate::controls::load(); crate::controls::wire() },
         maximum_video_dimension: Some(w.max(h) as u32),
-        video_codecs: vec![VideoCodec::H264],
+        // HEVC first when a hardware HEVC encoder exists, like Beacon for Mac.
+        video_codecs: if crate::mf::MfEncoder::hevc_available() { vec![VideoCodec::Hevc, VideoCodec::H264] } else { vec![VideoCodec::H264] },
         // AAC first when Windows' encoder works here (Beam asks for it first), PCM otherwise.
         audio_codecs: if crate::aac::AacEncoder::new(48000, 128).is_ok() { vec![AudioCodec::AacLc, AudioCodec::PcmF32le] } else { vec![AudioCodec::PcmF32le] },
         ..Default::default()
@@ -225,6 +226,17 @@ pub fn run() {
     });
     let _ = app.me.set(Arc::downgrade(&app));
     let host = Host::new(caps, store.clone(), app.clone());
+    {
+        // phone-buttons.json edits reach the next connection.
+        let host = host.clone();
+        std::thread::Builder::new().name("beacon-buttons".into()).spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            if crate::controls::load() {
+                log::info!("phone buttons changed; the phone gets them on its next connection");
+                host.set_capabilities(|c| c.controls = crate::controls::wire());
+            }
+        }).ok();
+    }
     // UDP media (rtc2) on by default; BEACON_NO_UDP=1 keeps everything on TCP.
     host.offer_rtc.store(std::env::var_os("BEACON_NO_UDP").is_none(), std::sync::atomic::Ordering::Relaxed);
     *app.host.lock().unwrap() = Some(host.clone());
@@ -252,5 +264,25 @@ pub fn run() {
     }
     // Keep capture and Bonjour alive for the life of the process.
     let _keep = _mdns;
-    ui::run(host, store);
+    let actions = {
+        let (app_d, host_d) = (app.clone(), host.clone());
+        let (store_f, host_f) = (store.clone(), host.clone());
+        ui::UiActions {
+            select_display: Box::new(move |name| {
+                log::info!("streaming display {name}");
+                state::set_display_name(&name);
+                if state::get().window.is_none() {
+                    app_d.switch_capture(None);
+                }
+                let (_, _, w, h) = crate::capture::primary_monitor_rect();
+                host_d.set_capabilities(|c| c.maximum_video_dimension = Some(w.max(h) as u32));
+            }),
+            forget_device: Box::new(move |id| {
+                store_f.forget(&id);
+                host_f.unpair(&id);
+                log::info!("forgot a paired device");
+            }),
+        }
+    };
+    ui::run(host, store, actions);
 }

@@ -9,7 +9,8 @@ use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
-use windows::Win32::Foundation::{HMODULE, POINT};
+use windows::core::BOOL;
+use windows::Win32::Foundation::{HMODULE, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
@@ -17,7 +18,8 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
+use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY};
+use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 
@@ -58,15 +60,58 @@ impl Drop for Capture {
     }
 }
 
-/// The primary monitor's rectangle in virtual-desktop pixels (left, top, width, height).
-pub fn primary_monitor_rect() -> (i32, i32, i32, i32) {
+pub struct Monitor {
+    pub handle: HMONITOR,
+    /// Device name, e.g. \\.\DISPLAY2: stable across restarts, used to remember the choice.
+    pub name: String,
+    pub rect: (i32, i32, i32, i32),
+    pub primary: bool,
+}
+
+unsafe extern "system" fn collect_monitor(handle: HMONITOR, _dc: HDC, _r: *mut RECT, data: LPARAM) -> BOOL {
+    let out = &mut *(data.0 as *mut Vec<Monitor>);
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    if GetMonitorInfoW(handle, &mut info as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool() {
+        let r = info.monitorInfo.rcMonitor;
+        let len = info.szDevice.iter().position(|c| *c == 0).unwrap_or(info.szDevice.len());
+        out.push(Monitor {
+            handle,
+            name: String::from_utf16_lossy(&info.szDevice[..len]),
+            rect: (r.left, r.top, r.right - r.left, r.bottom - r.top),
+            primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
+        });
+    }
+    true.into()
+}
+
+/// Every display, primary first.
+pub fn monitors() -> Vec<Monitor> {
+    let mut out: Vec<Monitor> = vec![];
     unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(collect_monitor), LPARAM(&mut out as *mut _ as isize));
+    }
+    out.sort_by_key(|m| !m.primary);
+    out
+}
+
+/// The display Beacon streams: the one chosen in the tray, else the primary one.
+pub fn selected_monitor() -> Option<Monitor> {
+    let all = monitors();
+    let chosen = crate::state::display_name();
+    let i = all.iter().position(|m| Some(&m.name) == chosen.as_ref()).unwrap_or(0);
+    all.into_iter().nth(i)
+}
+
+/// The streamed display's rectangle in virtual-desktop pixels (left, top, width, height).
+pub fn primary_monitor_rect() -> (i32, i32, i32, i32) {
+    selected_monitor().map(|m| m.rect).unwrap_or_else(|| unsafe {
         let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         let _ = GetMonitorInfoW(monitor, &mut info);
         let r = info.rcMonitor;
         (r.left, r.top, r.right - r.left, r.bottom - r.top)
-    }
+    })
 }
 
 fn create_device() -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
@@ -94,7 +139,7 @@ pub fn start(latest: Arc<Latest>, window: Option<u32>, on_closed: Box<dyn Fn() +
     let item: GraphicsCaptureItem = match window {
         Some(id) => unsafe { interop.CreateForWindow(crate::windows_list::hwnd_from_id(id))? },
         None => {
-            let monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+            let monitor = selected_monitor().map(|m| m.handle).unwrap_or_else(|| unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) });
             unsafe { interop.CreateForMonitor(monitor)? }
         }
     };

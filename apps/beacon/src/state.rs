@@ -14,6 +14,26 @@ pub struct CaptureState {
 
 pub static STATE: Mutex<CaptureState> = Mutex::new(CaptureState { window: None, crop: None });
 
+/// The chosen display's device name, remembered in %APPDATA%\Beacon\display.txt.
+static DISPLAY: Mutex<Option<String>> = Mutex::new(None);
+
+fn display_file() -> std::path::PathBuf {
+    crate::logging::data_dir().join("display.txt")
+}
+
+pub fn display_name() -> Option<String> {
+    let mut d = DISPLAY.lock().unwrap();
+    if d.is_none() {
+        *d = std::fs::read_to_string(display_file()).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    }
+    d.clone()
+}
+
+pub fn set_display_name(name: &str) {
+    *DISPLAY.lock().unwrap() = Some(name.to_string());
+    let _ = std::fs::write(display_file(), name);
+}
+
 pub fn get() -> CaptureState {
     *STATE.lock().unwrap()
 }

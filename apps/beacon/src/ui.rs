@@ -26,6 +26,15 @@ const ID_START_WITH_WINDOWS: usize = 10;
 const ID_FORGET: usize = 11;
 const ID_LOG: usize = 12;
 const ID_QUIT: usize = 13;
+const ID_EDIT_BUTTONS: usize = 14;
+const ID_DISPLAY_BASE: usize = 100;
+const ID_DEVICE_BASE: usize = 200;
+
+/// What the menu can ask the app to do.
+pub struct UiActions {
+    pub select_display: Box<dyn Fn(String) + Send + Sync>,
+    pub forget_device: Box<dyn Fn(String) + Send + Sync>,
+}
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
 struct Ui {
@@ -34,6 +43,7 @@ struct Ui {
     code: Mutex<Option<(String, String)>>,
     host: Arc<Host>,
     store: Arc<DpapiStore>,
+    actions: UiActions,
 }
 
 static UI: OnceLock<Ui> = OnceLock::new();
@@ -114,8 +124,33 @@ fn show_menu(window: HWND) {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let check = if starts_with_windows() { MF_CHECKED } else { MF_UNCHECKED };
         let _ = AppendMenuW(menu, MF_STRING | check, ID_START_WITH_WINDOWS, w!("Start with Windows"));
-        let forget_flags = if ui.store.count() == 0 { MF_STRING | MF_GRAYED } else { MF_STRING };
-        let _ = AppendMenuW(menu, forget_flags, ID_FORGET, w!("Forget paired devices…"));
+        // Display: which screen to stream.
+        let monitors = crate::capture::monitors();
+        let chosen = crate::capture::selected_monitor().map(|m| m.name);
+        if let Ok(sub) = CreatePopupMenu() {
+            for (i, m) in monitors.iter().enumerate() {
+                let label = wide(&format!("{} ({}x{}){}", m.name.trim_start_matches("\\\\.\\"), m.rect.2, m.rect.3, if m.primary { ", main" } else { "" }));
+                let check = if Some(&m.name) == chosen.as_ref() { MF_CHECKED } else { MF_UNCHECKED };
+                let _ = AppendMenuW(sub, MF_STRING | check, ID_DISPLAY_BASE + i, PCWSTR(label.as_ptr()));
+            }
+            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("Display"));
+        }
+        // Paired devices, each one forgettable.
+        let devices = ui.store.devices();
+        if let Ok(sub) = CreatePopupMenu() {
+            for (i, (_, name)) in devices.iter().enumerate() {
+                let label = wide(&format!("Forget {name}…"));
+                let _ = AppendMenuW(sub, MF_STRING, ID_DEVICE_BASE + i, PCWSTR(label.as_ptr()));
+            }
+            if !devices.is_empty() {
+                let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+            }
+            let forget_flags = if devices.is_empty() { MF_STRING | MF_GRAYED } else { MF_STRING };
+            let _ = AppendMenuW(sub, forget_flags, ID_FORGET, w!("Forget all…"));
+            let flags = if devices.is_empty() { MF_POPUP | MF_GRAYED } else { MF_POPUP };
+            let _ = AppendMenuW(menu, flags, sub.0 as usize, w!("Paired devices"));
+        }
+        let _ = AppendMenuW(menu, MF_STRING, ID_EDIT_BUTTONS, w!("Edit phone buttons…"));
         let _ = AppendMenuW(menu, MF_STRING, ID_LOG, w!("Open log"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("Quit"));
@@ -134,8 +169,28 @@ fn show_menu(window: HWND) {
                     MB_YESNO | MB_ICONWARNING,
                 );
                 if answer == IDYES {
-                    ui.store.forget_all();
+                    for (device_id, _) in ui.store.devices() {
+                        (ui.actions.forget_device)(device_id);
+                    }
                     log::info!("forgot every paired device from the menu");
+                }
+            }
+            ID_EDIT_BUTTONS => {
+                crate::controls::load(); // writes the file the first time
+                let path = wide(&crate::controls::path().display().to_string());
+                ShellExecuteW(None, w!("open"), w!("notepad.exe"), PCWSTR(path.as_ptr()), None, SW_SHOWNORMAL);
+            }
+            id if (ID_DISPLAY_BASE..ID_DISPLAY_BASE + 50).contains(&id) => {
+                if let Some(m) = monitors.get(id - ID_DISPLAY_BASE) {
+                    (ui.actions.select_display)(m.name.clone());
+                }
+            }
+            id if (ID_DEVICE_BASE..ID_DEVICE_BASE + 100).contains(&id) => {
+                if let Some((device_id, name)) = devices.get(id - ID_DEVICE_BASE) {
+                    let text = wide(&format!("Forget {name}? It will need a new code to connect."));
+                    if MessageBoxW(Some(window), PCWSTR(text.as_ptr()), w!("Beacon"), MB_YESNO | MB_ICONWARNING) == IDYES {
+                        (ui.actions.forget_device)(device_id.clone());
+                    }
                 }
             }
             ID_LOG => {
@@ -283,7 +338,7 @@ unsafe extern "system" fn code_proc(window: HWND, msg: u32, wparam: WPARAM, lpar
 }
 
 /// Creates the tray icon and runs the message loop. Does not return.
-pub fn run(host: Arc<Host>, store: Arc<DpapiStore>) -> ! {
+pub fn run(host: Arc<Host>, store: Arc<DpapiStore>, actions: UiActions) -> ! {
     unsafe {
         let instance = GetModuleHandleW(None).unwrap_or_default();
         let icon = LoadIconW(Some(instance.into()), PCWSTR(1 as _)).or_else(|_| LoadIconW(None, IDI_APPLICATION)).unwrap_or_default();
@@ -294,7 +349,7 @@ pub fn run(host: Arc<Host>, store: Arc<DpapiStore>) -> ! {
         RegisterClassW(&code_class);
         let window = CreateWindowExW(Default::default(), w!("BeaconTray"), w!("Beacon"), WINDOW_STYLE(0), 0, 0, 0, 0, None, None, Some(instance.into()), None)
             .expect("tray window");
-        let _ = UI.set(Ui { tray: Mutex::new(window.0 as isize), code_window: Mutex::new(0), code: Mutex::new(None), host, store });
+        let _ = UI.set(Ui { tray: Mutex::new(window.0 as isize), code_window: Mutex::new(0), code: Mutex::new(None), host, store, actions });
 
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,

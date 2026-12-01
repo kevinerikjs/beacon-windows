@@ -179,12 +179,12 @@ enum Engine {
     OpenH264(Encoder),
 }
 
-fn start_engine(w: usize, h: usize, fps: f64, cap: u64) -> Option<Engine> {
+fn start_engine(w: usize, h: usize, fps: f64, cap: u64, hevc: bool) -> Option<Engine> {
     let mut rate = bitrate(w, h, fps);
     if cap > 0 {
         rate = rate.min(cap.max(250_000) as u32);
     }
-    match MfEncoder::new(w as u32, h as u32, fps as u32, rate) {
+    match MfEncoder::new(w as u32, h as u32, fps as u32, rate, hevc) {
         Ok(e) => {
             log::info!("encoder: {} ({})", e.name, if e.hardware { "hardware" } else { "software" });
             return Some(Engine::Mf(e));
@@ -216,6 +216,12 @@ fn nal_units(annex_b: &[u8]) -> Vec<&[u8]> {
     starts.iter().enumerate().map(|(k, &s)| &annex_b[s..starts.get(k + 1).copied().unwrap_or(annex_b.len())]).collect()
 }
 
+/// HEVC: VPS 32, SPS 33, PPS 34; 16-21 are random-access (keyframe) pictures.
+fn hevc_nal_type(nal: &[u8]) -> u8 {
+    let off = if nal.len() > 3 && nal[2] == 1 { 3 } else { 4 };
+    nal.get(off).map_or(0, |b| (b >> 1) & 0x3F)
+}
+
 fn nal_type(nal: &[u8]) -> u8 {
     let off = if nal.len() > 3 && nal[2] == 1 { 3 } else { 4 };
     nal.get(off).map_or(0, |b| b & 0x1F)
@@ -230,6 +236,8 @@ pub fn run(host: Arc<Host>, latest: Arc<Latest>, control: Arc<VideoControl>) {
     let mut ladder = Ladder::new();
     let mut active_preset = String::new();
     let mut active_cap = 0u64;
+    let hevc_ok = MfEncoder::hevc_available();
+    let mut codec = VideoCodec::H264;
     let mut last_ps: Vec<u8> = vec![];
     let mut frame_number = 0u32;
     let mut last_sent = Instant::now() - Duration::from_secs(10);
@@ -256,6 +264,12 @@ pub fn run(host: Arc<Host>, latest: Arc<Latest>, control: Arc<VideoControl>) {
         let chosen = control.preset.lock().unwrap().clone();
         let preset = if chosen == "auto" { ladder.step(*control.feedback.lock().unwrap()).to_string() } else { chosen.clone() };
         let cap = control.bitrate_cap.load(Ordering::Relaxed);
+        let wanted_codec = if hevc_ok { host.shared_video_codec() } else { VideoCodec::H264 };
+        if wanted_codec != codec {
+            log::info!("video codec -> {}", wanted_codec.wire_name());
+            codec = wanted_codec;
+            control.restart.store(true, Ordering::SeqCst);
+        }
         if preset != active_preset || cap != active_cap {
             if chosen == "auto" && !active_preset.is_empty() && preset != active_preset {
                 log::info!("auto quality: {active_preset} -> {preset}");
@@ -269,7 +283,11 @@ pub fn run(host: Arc<Host>, latest: Arc<Latest>, control: Arc<VideoControl>) {
             size = frame_size(frame.width, frame.height, &preset);
             fps = preset_target(&preset).1;
             drop(encoder.take()); // the old session ends before the new one starts
-            encoder = start_engine(size.0, size.1, fps, cap);
+            encoder = start_engine(size.0, size.1, fps, cap, codec == VideoCodec::Hevc);
+            if encoder.is_none() && codec == VideoCodec::Hevc {
+                codec = VideoCodec::H264;
+                encoder = start_engine(size.0, size.1, fps, cap, false);
+            }
             if encoder.is_none() {
                 continue;
             }
@@ -310,17 +328,22 @@ pub fn run(host: Arc<Host>, latest: Arc<Latest>, control: Arc<VideoControl>) {
         }
         let (mut ps, mut body, mut key) = (vec![], vec![], false);
         for nal in nal_units(&annex_b) {
-            match nal_type(nal) {
-                7 | 8 => ps.extend_from_slice(nal),
-                5 => {
-                    key = true;
-                    body.extend_from_slice(nal)
-                }
-                _ => body.extend_from_slice(nal),
+            let (is_ps, is_key) = if codec == VideoCodec::Hevc {
+                let t = hevc_nal_type(nal);
+                ((32..=34).contains(&t), (16..=21).contains(&t))
+            } else {
+                let t = nal_type(nal);
+                (t == 7 || t == 8, t == 5)
+            };
+            if is_ps {
+                ps.extend_from_slice(nal);
+            } else {
+                key |= is_key;
+                body.extend_from_slice(nal);
             }
         }
         if !ps.is_empty() && ps != last_ps {
-            host.broadcast_parameter_sets(VideoCodec::H264, &ps);
+            host.broadcast_parameter_sets(codec, &ps);
             last_ps = ps;
         }
         frame_number = frame_number.wrapping_add(1);

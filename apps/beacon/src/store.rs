@@ -46,6 +46,17 @@ impl DpapiStore {
         self.file.lock().unwrap().devices.len()
     }
 
+    /// Paired devices as (id, name), oldest first.
+    pub fn devices(&self) -> Vec<(String, String)> {
+        self.file.lock().unwrap().devices.iter().map(|e| (e.id.clone(), e.name.clone())).collect()
+    }
+
+    pub fn forget(&self, id: &str) {
+        let mut f = self.file.lock().unwrap();
+        f.devices.retain(|e| e.id != id);
+        self.save(&f);
+    }
+
     pub fn forget_all(&self) {
         let mut f = self.file.lock().unwrap();
         f.devices.clear();

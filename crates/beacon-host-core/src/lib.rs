@@ -80,6 +80,8 @@ struct Client {
     /// `video_pause` (picture in picture closed, app in the background): no video until
     /// `video_resume`, which restarts from parameter sets and a keyframe.
     video_paused: bool,
+    /// The paired device signed in on this connection.
+    device_id: Option<String>,
     signed_in: bool,
     wants_audio: bool,
     /// Dropping video until the next keyframe after a full queue.
@@ -190,6 +192,28 @@ impl Host {
         self.fan_out(|c| c.wants_audio && c.audio_codec == codec && !c.on_rtc(), &[body], false);
     }
 
+    /// A device was forgotten on this computer: its connections are told `unpaired` (the
+    /// phone drops its pairing) and closed.
+    pub fn unpair(&self, device_id: &str) {
+        let clients = self.clients.lock().unwrap();
+        for c in clients.values().filter(|c| c.device_id.as_deref() == Some(device_id)) {
+            let msg = PairingMessage::new(PairingType::Unpaired);
+            let _ = c.tx.try_send(Outbound::Frame(Packet::new(PacketType::Control, 0, msg.encode()).encode()));
+            let _ = c.tx.try_send(Outbound::Close);
+        }
+    }
+
+    /// The codec to encode: HEVC only when every signed-in client negotiated it (frames
+    /// decode against the latest parameter sets, so an HEVC client takes H.264 too).
+    pub fn shared_video_codec(&self) -> VideoCodec {
+        let clients = self.clients.lock().unwrap();
+        let mut signed_in = clients.values().filter(|c| c.signed_in).peekable();
+        if signed_in.peek().is_none() {
+            return VideoCodec::H264;
+        }
+        if signed_in.all(|c| c.video_codec == VideoCodec::Hevc) { VideoCodec::Hevc } else { VideoCodec::H264 }
+    }
+
     /// Whether any signed-in client takes audio in `codec`, so the app encodes only what is
     /// needed.
     pub fn wants_audio_codec(&self, codec: AudioCodec) -> bool {
@@ -290,6 +314,7 @@ impl Host {
             video_codec: VideoCodec::H264,
             audio_codec: AudioCodec::PcmF32le,
             video_paused: false,
+            device_id: None,
             signed_in: false,
             wants_audio: true,
             waiting_for_keyframe: AtomicBool::new(false),
@@ -389,6 +414,7 @@ impl Host {
                             c.wants_audio = session.wants_audio;
                             c.video_codec = session.video_codec;
                             c.audio_codec = session.audio_codec;
+                            c.device_id = Some(session.device_id.clone());
                         }
                         if let Some((codec, ps)) = self.last_parameter_sets.lock().unwrap().clone() {
                             let _ = tx.try_send(Outbound::Frame(packet::parameter_sets_packet(codec, &ps).encode()));
