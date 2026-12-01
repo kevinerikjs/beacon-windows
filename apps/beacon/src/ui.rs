@@ -29,11 +29,16 @@ const ID_QUIT: usize = 13;
 const ID_EDIT_BUTTONS: usize = 14;
 const ID_DISPLAY_BASE: usize = 100;
 const ID_DEVICE_BASE: usize = 200;
+const ID_WHOLE_SCREEN: usize = 15;
+const ID_WINDOW_BASE: usize = 300;
+const HOTKEY_ID: i32 = 1;
 
 /// What the menu can ask the app to do.
 pub struct UiActions {
     pub select_display: Box<dyn Fn(String) + Send + Sync>,
     pub forget_device: Box<dyn Fn(String) + Send + Sync>,
+    /// Stream one window (Some) or the whole screen (None), as if a phone asked.
+    pub select_window: Box<dyn Fn(Option<u32>) + Send + Sync>,
 }
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
@@ -124,6 +129,21 @@ fn show_menu(window: HWND) {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let check = if starts_with_windows() { MF_CHECKED } else { MF_UNCHECKED };
         let _ = AppendMenuW(menu, MF_STRING | check, ID_START_WITH_WINDOWS, w!("Start with Windows"));
+        // Stream: the whole screen or one window, chosen here like Beacon for Mac's menu.
+        let windows = crate::windows_list::list();
+        let current = crate::state::get().window;
+        if let Ok(sub) = CreatePopupMenu() {
+            let check = if current.is_none() { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(sub, MF_STRING | check, ID_WHOLE_SCREEN, w!("Whole screen"));
+            let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+            for (i, win) in windows.iter().take(20).enumerate() {
+                let title: String = win.title.chars().take(48).collect();
+                let label = wide(&if win.app.is_empty() { title } else { format!("{} \u{00B7} {}", win.app, title) });
+                let check = if current == Some(win.id) { MF_CHECKED } else { MF_UNCHECKED };
+                let _ = AppendMenuW(sub, MF_STRING | check, ID_WINDOW_BASE + i, PCWSTR(label.as_ptr()));
+            }
+            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("Stream (Ctrl+Alt+Shift+B: front window)"));
+        }
         // Display: which screen to stream.
         let monitors = crate::capture::monitors();
         let chosen = crate::capture::selected_monitor().map(|m| m.name);
@@ -173,6 +193,12 @@ fn show_menu(window: HWND) {
                         (ui.actions.forget_device)(device_id);
                     }
                     log::info!("forgot every paired device from the menu");
+                }
+            }
+            ID_WHOLE_SCREEN => (ui.actions.select_window)(None),
+            id if (ID_WINDOW_BASE..ID_WINDOW_BASE + 20).contains(&id) => {
+                if let Some(win) = windows.get(id - ID_WINDOW_BASE) {
+                    (ui.actions.select_window)(Some(win.id));
                 }
             }
             ID_EDIT_BUTTONS => {
@@ -300,6 +326,15 @@ fn paint_code(window: HWND) {
 
 unsafe extern "system" fn tray_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
+        WM_HOTKEY if wparam.0 as i32 == HOTKEY_ID => {
+            // Toggle: stream the front window, or back to the whole screen.
+            if let Some(ui) = UI.get() {
+                let front = crate::windows_list::id_of(GetForegroundWindow());
+                let target = if crate::state::get().window == Some(front) { None } else { Some(front) };
+                (ui.actions.select_window)(target);
+            }
+            LRESULT(0)
+        }
         WM_TRAY => {
             let event = (lparam.0 & 0xFFFF) as u32;
             if event == WM_RBUTTONUP || event == WM_CONTEXTMENU || event == WM_LBUTTONUP {
@@ -362,6 +397,17 @@ pub fn run(host: Arc<Host>, store: Arc<DpapiStore>, actions: UiActions) -> ! {
         };
         for (i, c) in "Beacon".encode_utf16().enumerate() {
             nid.szTip[i] = c;
+        }
+        // The Mac's global hotkey has a Windows twin: Ctrl+Alt+Shift+B.
+        if windows::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey(
+            Some(window),
+            HOTKEY_ID,
+            windows::Win32::UI::Input::KeyboardAndMouse::MOD_CONTROL | windows::Win32::UI::Input::KeyboardAndMouse::MOD_ALT | windows::Win32::UI::Input::KeyboardAndMouse::MOD_SHIFT | windows::Win32::UI::Input::KeyboardAndMouse::MOD_NOREPEAT,
+            'B' as u32,
+        )
+        .is_err()
+        {
+            log::warn!("Ctrl+Alt+Shift+B is taken by another app; the hotkey is off");
         }
         if !Shell_NotifyIconW(NIM_ADD, &mut nid).as_bool() {
             log::warn!("could not add the notification-area icon");

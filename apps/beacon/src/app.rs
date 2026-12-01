@@ -277,6 +277,14 @@ pub fn run() {
                 let (_, _, w, h) = crate::capture::primary_monitor_rect();
                 host_d.set_capabilities(|c| c.maximum_video_dimension = Some(w.max(h) as u32));
             }),
+            select_window: {
+                let app_w = app.clone();
+                Box::new(move |window: Option<u32>| {
+                    if app_w.switch_capture(window) || window.is_none() {
+                        app_w.broadcast_capture_mode(None);
+                    }
+                })
+            },
             forget_device: Box::new(move |id| {
                 store_f.forget(&id);
                 host_f.unpair(&id);
