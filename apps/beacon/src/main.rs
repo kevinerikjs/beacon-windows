@@ -16,6 +16,8 @@ mod input;
 #[cfg(windows)]
 mod logging;
 #[cfg(windows)]
+mod mf;
+#[cfg(windows)]
 mod store;
 #[cfg(windows)]
 mod ui;

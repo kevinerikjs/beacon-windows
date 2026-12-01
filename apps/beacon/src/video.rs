@@ -2,15 +2,19 @@
 //! the preset's size (keeping the screen's shape, no letterbox), converts BGRA to I420 and
 //! encodes H.264. Parameter sets go out as `.parameterSets`, the rest as video.
 //!
-//! The encoder is openh264 for now: it runs everywhere, including VMs with no GPU encoder.
-//! The Media Foundation hardware encoder replaces it for release (openh264 built from source
-//! is not covered by Cisco's H.264 patent licence).
+//! The encoder is Media Foundation (`mf.rs`): hardware when the PC has one, else Windows'
+//! own software H.264 encoder. openh264 is only a fallback for test builds
+//! (`--features openh264`): built from source it is not covered by Cisco's patent licence.
 
 use crate::capture::{Frame, Latest};
+use crate::mf::MfEncoder;
 use beacon_host_core::phoros_wire::packet::VideoCodec;
 use beacon_host_core::Host;
+#[cfg(feature = "openh264")]
 use openh264::encoder::{Encoder, EncoderConfig, FrameRate};
+#[cfg(feature = "openh264")]
 use openh264::formats::YUVBuffer;
+#[cfg(feature = "openh264")]
 use openh264::OpenH264API;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -83,6 +87,52 @@ fn bgra_to_i420(f: &Frame, dw: usize, dh: usize) -> Vec<u8> {
     out
 }
 
+/// BGRA (any size) to NV12 at `dw` x `dh`: the I420 planes with U and V interleaved.
+fn bgra_to_nv12(f: &Frame, dw: usize, dh: usize) -> Vec<u8> {
+    let i420 = bgra_to_i420(f, dw, dh);
+    let (y, rest) = i420.split_at(dw * dh);
+    let (u, v) = rest.split_at(dw * dh / 4);
+    let mut out = Vec::with_capacity(i420.len());
+    out.extend_from_slice(y);
+    for i in 0..u.len() {
+        out.push(u[i]);
+        out.push(v[i]);
+    }
+    out
+}
+
+/// Bits per second for a frame size and rate, close to Beacon for Mac's presets.
+fn bitrate(w: usize, h: usize, fps: f64) -> u32 {
+    let pixels_per_sec = (w * h) as f64 * fps;
+    // ~0.1 bit per pixel at 30 fps 1080p (6 Mbps), capped for 4K60.
+    ((pixels_per_sec * 0.1).clamp(2_000_000.0, 40_000_000.0)) as u32
+}
+
+enum Engine {
+    Mf(MfEncoder),
+    #[cfg(feature = "openh264")]
+    OpenH264(Encoder),
+}
+
+fn start_engine(w: usize, h: usize, fps: f64) -> Option<Engine> {
+    match MfEncoder::new(w as u32, h as u32, fps as u32, bitrate(w, h, fps)) {
+        Ok(e) => {
+            log::info!("encoder: {} ({})", e.name, if e.hardware { "hardware" } else { "software" });
+            return Some(Engine::Mf(e));
+        }
+        Err(e) => log::error!("Media Foundation H.264 encoder unavailable: {e}"),
+    }
+    #[cfg(feature = "openh264")]
+    {
+        let config = EncoderConfig::new().max_frame_rate(FrameRate::from_hz(fps as f32));
+        if let Ok(e) = Encoder::with_api_config(OpenH264API::from_source(), config) {
+            log::warn!("encoder: openh264 (test builds only)");
+            return Some(Engine::OpenH264(e));
+        }
+    }
+    None
+}
+
 fn nal_units(annex_b: &[u8]) -> Vec<&[u8]> {
     let mut starts = vec![];
     let mut i = 0;
@@ -103,7 +153,7 @@ fn nal_type(nal: &[u8]) -> u8 {
 }
 
 pub fn run(host: Arc<Host>, latest: Arc<Latest>, control: Arc<VideoControl>) {
-    let mut encoder: Option<Encoder> = None;
+    let mut encoder: Option<Engine> = None;
     let (mut size, mut src_size) = ((0usize, 0usize), (0usize, 0usize));
     let mut fps = 30.0;
     let mut last_seq = 0u64;
@@ -126,13 +176,10 @@ pub fn run(host: Arc<Host>, latest: Arc<Latest>, control: Arc<VideoControl>) {
             src_size = (frame.width, frame.height);
             size = frame_size(frame.width, frame.height, &preset);
             fps = preset_target(&preset).1;
-            let config = EncoderConfig::new().max_frame_rate(FrameRate::from_hz(fps as f32));
-            match Encoder::with_api_config(OpenH264API::from_source(), config) {
-                Ok(e) => encoder = Some(e),
-                Err(e) => {
-                    log::error!("encoder start failed: {e}");
-                    continue;
-                }
+            drop(encoder.take()); // the old session ends before the new one starts
+            encoder = start_engine(size.0, size.1, fps);
+            if encoder.is_none() {
+                continue;
             }
             last_ps.clear();
             control.keyframe.store(true, Ordering::SeqCst);
@@ -145,13 +192,27 @@ pub fn run(host: Arc<Host>, latest: Arc<Latest>, control: Arc<VideoControl>) {
             continue;
         }
         last_seq = frame.sequence;
-        let enc = encoder.as_mut().unwrap();
-        if want_key {
-            enc.force_intra_frame();
-        }
-        let yuv = YUVBuffer::from_vec(bgra_to_i420(&frame, size.0, size.1), size.0, size.1);
-        let Ok(bits) = enc.encode(&yuv) else { continue };
-        let annex_b = bits.to_vec();
+        let annex_b: Vec<u8> = match encoder.as_mut().unwrap() {
+            Engine::Mf(e) => match e.encode(&bgra_to_nv12(&frame, size.0, size.1), want_key) {
+                Ok(units) => units.concat(),
+                Err(err) => {
+                    log::error!("encode failed: {err}; restarting the encoder");
+                    control.restart.store(true, Ordering::SeqCst);
+                    continue;
+                }
+            },
+            #[cfg(feature = "openh264")]
+            Engine::OpenH264(e) => {
+                if want_key {
+                    e.force_intra_frame();
+                }
+                let yuv = YUVBuffer::from_vec(bgra_to_i420(&frame, size.0, size.1), size.0, size.1);
+                match e.encode(&yuv) {
+                    Ok(bits) => bits.to_vec(),
+                    Err(_) => continue,
+                }
+            }
+        };
         if annex_b.is_empty() {
             continue;
         }

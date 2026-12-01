@@ -14,6 +14,8 @@ path = "src/main.rs"
 # Test builds only: pre-pairs the Phoros latency harness client (a published test secret).
 # Never enable for a release.
 dev-harness = []
+# Test builds only: openh264 when Media Foundation has no H.264 encoder.
+openh264 = ["dep:openh264"]
 
 [dependencies]
 beacon-host-core = { path = "../../crates/beacon-host-core" }
@@ -23,7 +25,7 @@ log = "0.4"
 hex = "0.4"
 
 [target.'cfg(windows)'.dependencies]
-openh264 = "0.9"
+openh264 = { version = "0.9", optional = true }
 mdns-sd = "0.22"
 if-addrs = "0.13"
 windows = { version = "0.61", features = [
@@ -43,7 +45,9 @@ windows = { version = "0.61", features = [
   "Win32_System_Com",
   "Win32_System_Com_StructuredStorage",
   "Win32_System_Variant",
+  "Win32_System_Ole",
   "Win32_Media_Audio",
+  "Win32_Media_MediaFoundation",
   "Win32_Media_KernelStreaming",
   "Win32_Media_Multimedia",
   "Win32_Security_Cryptography",
