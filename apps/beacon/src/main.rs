@@ -10,6 +10,8 @@ mod audio;
 #[cfg(windows)]
 mod capture;
 #[cfg(windows)]
+mod controls;
+#[cfg(windows)]
 mod discovery;
 #[cfg(windows)]
 mod input;

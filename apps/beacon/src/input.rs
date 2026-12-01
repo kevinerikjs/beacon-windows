@@ -140,8 +140,11 @@ fn num(v: &Value, k: &str) -> Option<f64> {
 pub fn media_key(msg: &ControlMessage) {
     let Some(p) = msg.payload.as_ref() else { return };
     // `controlID` names a button this host advertised and takes precedence over `key`.
-    // Beacon for Windows advertises none yet, so a message carrying one is not for us.
-    if p.get("controlID").and_then(Value::as_str).is_some() {
+    // An ID we don't know (another host's layout, a test tool) is ignored.
+    if let Some(id) = p.get("controlID").and_then(Value::as_str) {
+        if let Some(vk) = crate::controls::key_for(id) {
+            tap(vk);
+        }
         return;
     }
     if let Some(click) = p.get("click") {

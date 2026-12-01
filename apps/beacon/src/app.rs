@@ -68,6 +68,8 @@ impl HostDelegate for App {
             }
             "media_key" => input::media_key(m),
             "video_resume" | "stream_request" => self.video.keyframe.store(true, Ordering::SeqCst),
+            // Pausing is the client's choice; the encoder keeps running for other clients.
+            "audio_enable_request" => {}
             other => log::info!("session {session}: {other} (not handled yet)"),
         }
     }
@@ -105,6 +107,8 @@ pub fn run() {
         device_name: Some(discovery::computer_name()),
         remote_hosts: discovery::tailscale_addresses(),
         supports_pointer: true,
+        supports_audio_toggle: true,
+        controls: crate::controls::default_layout(),
         maximum_video_dimension: Some(w.max(h) as u32),
         video_codecs: vec![VideoCodec::H264],
         audio_codecs: vec![AudioCodec::PcmF32le],
