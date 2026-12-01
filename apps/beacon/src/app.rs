@@ -2,7 +2,7 @@
 
 use crate::capture::{self, primary_monitor_rect, Latest};
 use crate::store::DpapiStore;
-use crate::{audio, discovery, input, logging, video};
+use crate::{audio, discovery, input, logging, ui, video};
 use beacon_host_core::phoros_wire::message::ControlMessage;
 use beacon_host_core::phoros_wire::packet::{AudioCodec, ControllerReport, VideoCodec};
 use beacon_host_core::phoros_wire::pairing::HostCapabilities;
@@ -27,11 +27,15 @@ impl HostDelegate for App {
     fn show_code(&self, device_name: &str, code: &str) {
         // The pairing window comes with the tray UI; until then the code goes to the log
         // and to pairing-code.txt (read by the test scripts).
-        log::info!("pairing code for {device_name}: {code}");
+        log::info!("pairing requested by {device_name}");
+        ui::show_code(device_name, code);
+        // Test scripts read the code from here; only test builds write it.
+        #[cfg(feature = "dev-harness")]
         let _ = std::fs::write(logging::data_dir().join("pairing-code.txt"), code);
     }
 
     fn hide_code(&self) {
+        ui::hide_code();
         let _ = std::fs::remove_file(logging::data_dir().join("pairing-code.txt"));
     }
 
@@ -107,7 +111,7 @@ pub fn run() {
         ..Default::default()
     };
     let app = Arc::new(App { host: Mutex::new(None), video: video::VideoControl::new(), audio_format: Arc::new(Mutex::new(None)) });
-    let host = Host::new(caps, store, app.clone());
+    let host = Host::new(caps, store.clone(), app.clone());
     *app.host.lock().unwrap() = Some(host.clone());
 
     let latest = Arc::new(Latest::default());
@@ -132,5 +136,11 @@ pub fn run() {
         let (host, running, fmt) = (host.clone(), running.clone(), app.audio_format.clone());
         std::thread::Builder::new().name("beacon-audio".into()).spawn(move || audio::run(host, running, fmt)).ok();
     }
-    video::run(host, latest, app.video.clone());
+    {
+        let (host, latest, control) = (host.clone(), latest.clone(), app.video.clone());
+        std::thread::Builder::new().name("beacon-video".into()).spawn(move || video::run(host, latest, control)).ok();
+    }
+    // Keep capture and Bonjour alive for the life of the process.
+    let _keep = (_capture, _mdns);
+    ui::run(host, store);
 }

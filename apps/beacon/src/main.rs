@@ -1,5 +1,8 @@
 //! Beacon for Windows. See README.md. Windows only; on other systems it prints a note.
 
+// No console window in release builds: Beacon lives in the notification area.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 #[cfg(windows)]
 mod app;
 #[cfg(windows)]
@@ -14,6 +17,8 @@ mod input;
 mod logging;
 #[cfg(windows)]
 mod store;
+#[cfg(windows)]
+mod ui;
 #[cfg(windows)]
 mod video;
 
