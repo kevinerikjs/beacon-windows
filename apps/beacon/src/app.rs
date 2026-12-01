@@ -112,6 +112,8 @@ pub fn run() {
     };
     let app = Arc::new(App { host: Mutex::new(None), video: video::VideoControl::new(), audio_format: Arc::new(Mutex::new(None)) });
     let host = Host::new(caps, store.clone(), app.clone());
+    // UDP media (rtc2) on by default; BEACON_NO_UDP=1 keeps everything on TCP.
+    host.offer_rtc.store(std::env::var_os("BEACON_NO_UDP").is_none(), std::sync::atomic::Ordering::Relaxed);
     *app.host.lock().unwrap() = Some(host.clone());
 
     let latest = Arc::new(Latest::default());
@@ -132,7 +134,7 @@ pub fn run() {
     let _mdns = discovery::advertise(DEFAULT_PORT);
 
     let running = Arc::new(AtomicBool::new(true));
-    {
+    if std::env::var_os("BEACON_NO_AUDIO").is_none() {
         let (host, running, fmt) = (host.clone(), running.clone(), app.audio_format.clone());
         std::thread::Builder::new().name("beacon-audio".into()).spawn(move || audio::run(host, running, fmt)).ok();
     }

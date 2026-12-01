@@ -5,3 +5,8 @@ members = ["crates/phoros-wire", "crates/beacon-host-core", "apps/beacon-dev", "
 [workspace.package]
 edition = "2021"
 license = "AGPL-3.0-only"
+
+# phoros-core's own patches (a [patch] in a dependency is ignored, so the workspace repeats it).
+[patch.crates-io]
+str0m = { path = "../phoros/Core/phoros-core/vendor/str0m" }
+apple-cryptokit-rs = { path = "../phoros/Core/phoros-core/vendor/apple-cryptokit-rs" }

@@ -139,6 +139,11 @@ fn num(v: &Value, k: &str) -> Option<f64> {
 /// Handles one `media_key` message.
 pub fn media_key(msg: &ControlMessage) {
     let Some(p) = msg.payload.as_ref() else { return };
+    // `controlID` names a button this host advertised and takes precedence over `key`.
+    // Beacon for Windows advertises none yet, so a message carrying one is not for us.
+    if p.get("controlID").and_then(Value::as_str).is_some() {
+        return;
+    }
     if let Some(click) = p.get("click") {
         let (x, y) = (num(click, "x").unwrap_or(0.5), num(click, "y").unwrap_or(0.5));
         let (down, up) = buttons(click.get("button").and_then(Value::as_str).unwrap_or("left"));

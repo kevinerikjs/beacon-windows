@@ -6,10 +6,16 @@ license.workspace = true
 description = "Beacon's host engine: listener, encrypted sessions, pairing, sign-in, control messages and media fan-out. Platform independent."
 publish = false
 
+[features]
+# The UDP media transport (rtc2) through phoros-core. Windows builds also enable
+# phoros-core's `rust-crypto`.
+rtc = ["dep:phoros-core"]
+
 [dependencies]
 phoros-wire = { path = "../phoros-wire" }
 serde_json = "1"
 log = "0.4"
+phoros-core = { path = "../../../phoros/Core/phoros-core", optional = true }
 
 [dev-dependencies]
 hex = "0.4"

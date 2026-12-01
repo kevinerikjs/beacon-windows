@@ -36,7 +36,13 @@ impl Link {
     }
     fn packet(&mut self) -> Option<Packet> {
         let sealed = read(&mut self.s, &mut self.d)?;
-        Packet::parse(&self.k.receiving.open(&sealed).ok()?)
+        match self.k.receiving.open(&sealed) {
+            Ok(body) => Packet::parse(&body),
+            Err(_) => {
+                eprintln!("DECRYPT FAILED on a {}-byte frame", sealed.len());
+                None
+            }
+        }
     }
     fn pairing(&mut self) -> PairingMessage {
         loop {
@@ -103,7 +109,20 @@ fn main() {
 
     let (mut frames, mut keyframes, mut ps, mut audio) = (0, 0, 0, 0);
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(3) {
+    let seconds: u64 = std::env::var("FAKE_SECONDS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+    let (mut next_probe, mut next_press, mut probe_id, mut press_id) = (Instant::now(), Instant::now(), 0u32, 0u32);
+    let like_harness = std::env::var_os("FAKE_LIKE_HARNESS").is_some();
+    while start.elapsed() < Duration::from_secs(seconds) {
+        if like_harness && Instant::now() >= next_probe {
+            probe_id += 1;
+            link.send(&ControlMessage::new("clock_probe", Some(serde_json::json!({ "id": probe_id, "sentAt": start.elapsed().as_micros() as i64 }))).encode());
+            next_probe += Duration::from_millis(250);
+        }
+        if like_harness && Instant::now() >= next_press {
+            press_id += 1;
+            link.send(&ControlMessage::new("media_key", Some(serde_json::json!({ "key": "play_pause", "controlID": format!("harness.press.{press_id}") }))).encode());
+            next_press += Duration::from_millis(700);
+        }
         match link.packet() {
             Some(p) => match p.kind {
                 PacketType::ParameterSets => ps += 1,
@@ -121,7 +140,7 @@ fn main() {
             None => break,
         }
     }
-    println!("in 3 s: {ps} parameter sets, {frames} frames ({keyframes} keyframes), {audio} audio chunks");
+    println!("in {seconds} s: {ps} parameter sets, {frames} frames ({keyframes} keyframes), {audio} audio chunks");
 
     let tap = serde_json::json!({ "key": "play_pause", "click": { "x": 0.33, "y": 0.97, "button": "left" } });
     link.send(&ControlMessage::new("media_key", Some(tap)).encode());

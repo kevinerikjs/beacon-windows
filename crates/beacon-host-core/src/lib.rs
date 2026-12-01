@@ -21,6 +21,9 @@ use std::time::{Duration, Instant};
 
 pub use phoros_wire;
 
+#[cfg(feature = "rtc")]
+pub mod rtc;
+
 /// Queue depth per client, in frames on the wire (a 1080p keyframe is ~100 fragments).
 const QUEUE_DEPTH: usize = 2048;
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(2);
@@ -69,6 +72,10 @@ enum Outbound {
 
 struct Client {
     tx: SyncSender<Outbound>,
+    /// The UDP transport once offered; media goes there while it is ready.
+    #[cfg(feature = "rtc")]
+    rtc: Option<Arc<rtc::Rtc>>,
+    video_codec: VideoCodec,
     signed_in: bool,
     wants_audio: bool,
     /// Dropping video until the next keyframe after a full queue.
@@ -84,6 +91,8 @@ pub struct Host {
     clock: Instant,
     /// Last parameter sets, so a client that joins mid-stream can decode at once.
     last_parameter_sets: Mutex<Option<(VideoCodec, Vec<u8>)>>,
+    /// Offer the UDP transport after sign-in (rtc builds).
+    pub offer_rtc: AtomicBool,
 }
 
 impl Host {
@@ -99,6 +108,7 @@ impl Host {
             next_id: AtomicU64::new(1),
             clock: Instant::now(),
             last_parameter_sets: Mutex::new(None),
+            offer_rtc: AtomicBool::new(cfg!(feature = "rtc")),
         })
     }
 
@@ -133,13 +143,27 @@ impl Host {
 
     pub fn broadcast_parameter_sets(&self, codec: VideoCodec, annex_b: &[u8]) {
         *self.last_parameter_sets.lock().unwrap() = Some((codec, annex_b.to_vec()));
+        #[cfg(feature = "rtc")]
+        for c in self.clients.lock().unwrap().values() {
+            if let Some(r) = c.rtc.as_ref().filter(|r| r.is_ready()) {
+                r.send_parameter_sets(codec as u8, annex_b);
+            }
+        }
         let body = packet::parameter_sets_packet(codec, annex_b).encode();
-        self.fan_out(|_| true, &[body], false);
+        self.fan_out(|c| !c.on_rtc(), &[body], false);
     }
 
     pub fn broadcast_video(&self, frame_number: u32, pts_micros: i64, keyframe: bool, annex_b: &[u8]) {
+        #[cfg(feature = "rtc")]
+        for c in self.clients.lock().unwrap().values() {
+            if let Some(r) = c.rtc.as_ref().filter(|r| r.is_ready()) {
+                if !r.send_video(annex_b, pts_micros, c.video_codec == VideoCodec::Hevc, keyframe) && !keyframe {
+                    self.delegate.keyframe_needed();
+                }
+            }
+        }
         let bodies: Vec<Vec<u8>> = packet::video_packets(frame_number, pts_micros, keyframe, annex_b).iter().map(Packet::encode).collect();
-        self.fan_out(|_| true, &bodies, true);
+        self.fan_out(|c| !c.on_rtc(), &bodies, true);
         if keyframe {
             for c in self.clients.lock().unwrap().values() {
                 c.waiting_for_keyframe.store(false, Ordering::Relaxed);
@@ -148,8 +172,14 @@ impl Host {
     }
 
     pub fn broadcast_audio(&self, codec: AudioCodec, sequence: u32, pts_micros: i64, audio: &[u8]) {
+        #[cfg(feature = "rtc")]
+        for c in self.clients.lock().unwrap().values().filter(|c| c.wants_audio) {
+            if let Some(r) = c.rtc.as_ref().filter(|r| r.is_ready()) {
+                r.send_audio(codec as u8, sequence, pts_micros, audio);
+            }
+        }
         let body = packet::audio_packet(codec, sequence, pts_micros, audio).encode();
-        self.fan_out(|c| c.wants_audio, &[body], false);
+        self.fan_out(|c| c.wants_audio && !c.on_rtc(), &[body], false);
     }
 
     /// Sends a control message to one client, or to all when `session` is None.
@@ -239,7 +269,16 @@ impl Host {
         if writer.is_err() {
             return;
         }
-        self.clients.lock().unwrap().insert(id, Client { tx: tx.clone(), signed_in: false, wants_audio: true, waiting_for_keyframe: AtomicBool::new(false) });
+        self.clients.lock().unwrap().insert(id, Client {
+            tx: tx.clone(),
+            #[cfg(feature = "rtc")]
+            rtc: None,
+            video_codec: VideoCodec::H264,
+            signed_in: false,
+            wants_audio: true,
+            waiting_for_keyframe: AtomicBool::new(false),
+        });
+        let local_ip = stream.local_addr().map(|a| a.ip()).ok();
 
         let mut pairing_host = PairingHost::default();
         let mut device_name: Option<String> = None;
@@ -256,7 +295,7 @@ impl Host {
                 continue;
             }
             if let Some(msg) = PairingMessage::parse(&body) {
-                if !self.handle_pairing(id, peer, &tx, &mut pairing_host, &mut device_name, secure_device.as_deref(), &msg) {
+                if !self.handle_pairing(id, peer, local_ip, &tx, &mut pairing_host, &mut device_name, secure_device.as_deref(), &msg) {
                     break;
                 }
                 continue;
@@ -271,7 +310,12 @@ impl Host {
         if pairing_host.is_active() {
             self.delegate.hide_code();
         }
-        let was_signed_in = self.clients.lock().unwrap().remove(&id).map_or(false, |c| c.signed_in);
+        let removed = self.clients.lock().unwrap().remove(&id);
+        #[cfg(feature = "rtc")]
+        if let Some(r) = removed.as_ref().and_then(|c| c.rtc.clone()) {
+            r.close();
+        }
+        let was_signed_in = removed.map_or(false, |c| c.signed_in);
         let _ = tx.try_send(Outbound::Close);
         let _ = stream.shutdown(std::net::Shutdown::Both);
         if was_signed_in {
@@ -287,7 +331,7 @@ impl Host {
     /// Returns false when the connection should close.
     #[allow(clippy::too_many_arguments)]
     fn handle_pairing(
-        &self, id: SessionId, peer: SocketAddr, tx: &SyncSender<Outbound>, pairing_host: &mut PairingHost,
+        self: &Arc<Self>, id: SessionId, peer: SocketAddr, local_ip: Option<std::net::IpAddr>, tx: &SyncSender<Outbound>, pairing_host: &mut PairingHost,
         device_name: &mut Option<String>, secure_device: Option<&str>, msg: &PairingMessage,
     ) -> bool {
         let caps = self.caps.lock().unwrap().clone();
@@ -327,6 +371,7 @@ impl Host {
                         if let Some(c) = self.clients.lock().unwrap().get_mut(&id) {
                             c.signed_in = true;
                             c.wants_audio = session.wants_audio;
+                            c.video_codec = session.video_codec;
                         }
                         if let Some((codec, ps)) = self.last_parameter_sets.lock().unwrap().clone() {
                             let _ = tx.try_send(Outbound::Frame(packet::parameter_sets_packet(codec, &ps).encode()));
@@ -343,6 +388,13 @@ impl Host {
                         };
                         self.delegate.session_started(id, &info);
                         self.delegate.keyframe_needed();
+                        #[cfg(feature = "rtc")]
+                        if let Some(ip) = local_ip.filter(|ip| !ip.is_loopback() || std::env::var_os("BEACON_RTC_LOOPBACK").is_some()) {
+                            if self.offer_rtc.load(Ordering::Relaxed) {
+                                self.offer_transport(id, ip, tx);
+                            }
+                        }
+                        let _ = local_ip;
                         true
                     }
                     Err(reply) => {
@@ -366,6 +418,19 @@ impl Host {
                 let received = self.now_micros();
                 if let (Some(pid), Some(sent)) = (msg.field("id"), msg.field("sentAt")) {
                     reply(ControlMessage::clock_reply(pid, sent, received, self.now_micros()));
+                }
+            }
+            #[cfg(feature = "rtc")]
+            "transport_answer" => {
+                let (Some(info), Some(addr)) = (msg.field("info").and_then(|v| v.as_str()), msg.field("address").and_then(|v| v.as_str())) else { return };
+                if msg.field("kind").and_then(|v| v.as_str()) != Some(rtc::KIND) {
+                    return;
+                }
+                let r = self.clients.lock().unwrap().get(&id).and_then(|c| c.rtc.clone());
+                if let Some(r) = r {
+                    if !r.set_remote(info, addr) {
+                        log::warn!("session {id}: transport answer not accepted");
+                    }
                 }
             }
             "audio_enable_request" => {
@@ -401,6 +466,118 @@ impl Host {
     }
 }
 
+impl Client {
+    fn on_rtc(&self) -> bool {
+        #[cfg(feature = "rtc")]
+        {
+            self.rtc.as_ref().map_or(false, |r| r.is_ready())
+        }
+        #[cfg(not(feature = "rtc"))]
+        {
+            false
+        }
+    }
+}
+
+#[cfg(feature = "rtc")]
+impl Host {
+    /// Opens a UDP peer on the interface the client used and offers it on TCP.
+    fn offer_transport(self: &Arc<Self>, id: SessionId, ip: std::net::IpAddr, tx: &SyncSender<Outbound>) {
+        let weak = Arc::downgrade(self);
+        let on_event: Arc<dyn Fn(rtc::RtcEvent) + Send + Sync> = Arc::new(move |ev| {
+            let Some(host) = weak.upgrade() else { return };
+            match ev {
+                rtc::RtcEvent::Ready => {
+                    log::info!("session {id}: media moves to UDP");
+                    // Not on this thread: it is phoros-core's socket thread, and the data
+                    // channels open on it while the send waits for them.
+                    let r = host.clients.lock().unwrap().get(&id).and_then(|c| c.rtc.clone());
+                    let ps = host.last_parameter_sets.lock().unwrap().clone();
+                    let delegate = host.delegate.clone();
+                    let _ = thread::Builder::new().name("beacon-rtc-ready".into()).spawn(move || {
+                        if let (Some(r), Some((codec, ps))) = (r, ps) {
+                            r.send_parameter_sets(codec as u8, &ps);
+                        }
+                        delegate.keyframe_needed();
+                    });
+                }
+                rtc::RtcEvent::Ended => host.fall_back(id, "peer ended"),
+                rtc::RtcEvent::KeyframeRequested => host.delegate.keyframe_needed(),
+                rtc::RtcEvent::Input { attached, report } => {
+                    if let Some(r) = ControllerReport::parse(&report) {
+                        host.delegate.controller(id, attached, &r);
+                    }
+                }
+                rtc::RtcEvent::Control(json) => {
+                    if let Some(ctrl) = ControlMessage::parse(&json) {
+                        let tx = host.clients.lock().unwrap().get(&id).map(|c| c.tx.clone());
+                        if let Some(tx) = tx {
+                            host.handle_control(id, &tx, &ctrl);
+                        }
+                    }
+                }
+            }
+        });
+        let Some((r, address, info)) = rtc::Rtc::open(ip, on_event) else {
+            log::warn!("session {id}: no UDP port free, staying on TCP");
+            return;
+        };
+        if let Some(c) = self.clients.lock().unwrap().get_mut(&id) {
+            c.rtc = Some(r);
+        }
+        let offer = ControlMessage::transport_offer(rtc::KIND, &address, &info, self.now_micros());
+        let _ = tx.try_send(Outbound::Frame(Packet::new(PacketType::Control, 0, offer.encode()).encode()));
+        log::info!("session {id}: offered UDP on {address}");
+        self.start_watchdog();
+    }
+
+    /// Media back to TCP for the rest of the session.
+    fn fall_back(&self, id: SessionId, reason: &str) {
+        let (r, tx) = {
+            let mut clients = self.clients.lock().unwrap();
+            let Some(c) = clients.get_mut(&id) else { return };
+            (c.rtc.take(), c.tx.clone())
+        };
+        let Some(r) = r else { return };
+        let was_ready = r.is_ready();
+        r.close();
+        if was_ready {
+            log::info!(
+                "session {id}: media back to TCP ({reason}); {} frames sent on UDP, {} failed, {} acks",
+                r.sent.load(Ordering::Relaxed), r.send_failures.load(Ordering::Relaxed), r.acks.load(Ordering::Relaxed)
+            );
+            let _ = tx.try_send(Outbound::Frame(Packet::new(PacketType::Control, 0, ControlMessage::transport_fallback().encode()).encode()));
+            if let Some((codec, ps)) = self.last_parameter_sets.lock().unwrap().clone() {
+                let _ = tx.try_send(Outbound::Frame(packet::parameter_sets_packet(codec, &ps).encode()));
+            }
+            self.delegate.keyframe_needed();
+        }
+    }
+
+    /// Every 250 ms: a peer whose frames go unacknowledged for 700 ms falls back.
+    fn start_watchdog(self: &Arc<Self>) {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        let weak = Arc::downgrade(self);
+        STARTED.call_once(move || {
+            let _ = thread::Builder::new().name("beacon-rtc-watchdog".into()).spawn(move || loop {
+                thread::sleep(Duration::from_millis(250));
+                let Some(host) = weak.upgrade() else { return };
+                let stalled: Vec<SessionId> = host
+                    .clients
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(_, c)| c.rtc.as_ref().map_or(false, |r| r.is_ready() && r.is_stalled(Duration::from_millis(700))))
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in stalled {
+                    host.fall_back(id, "no frame acks for 700 ms");
+                }
+            });
+        });
+    }
+}
+
 fn read_frame(stream: &mut TcpStream, decoder: &mut FrameDecoder, buf: &mut [u8]) -> Option<Vec<u8>> {
     loop {
         match decoder.next_frame() {
@@ -417,18 +594,29 @@ fn read_frame(stream: &mut TcpStream, decoder: &mut FrameDecoder, buf: &mut [u8]
 
 fn write_loop(mut stream: TcpStream, mut cipher: FrameCipher, rx: Receiver<Outbound>) {
     let heartbeat = Packet::new(PacketType::Heartbeat, 0, vec![]).encode();
+    let (mut frames, mut bytes) = (0u64, 0u64);
     loop {
         let item = match rx.recv_timeout(HEARTBEAT_EVERY) {
-            Ok(Outbound::Close) => return,
+            Ok(Outbound::Close) => break,
             Ok(Outbound::Frame(body)) => body,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => heartbeat.clone(),
-            Err(_) => return,
+            Err(_) => break,
         };
+        if frames < 60 && std::env::var_os("BEACON_TRACE_WIRE").is_some() {
+            let kind = Packet::parse(&item).map(|p| format!("{:?}/{}", p.kind, p.payload.len())).unwrap_or_else(|| "json".into());
+            let text = if item.len() > 10 && item[4] == PacketType::Control as u8 { String::from_utf8_lossy(&item[10..item.len().min(90)]).into_owned() } else { String::new() };
+            log::info!("wire #{frames} {kind} {text}");
+        }
         let sealed = cipher.seal(&item);
-        if stream.write_all(&framing::encode(&sealed)).is_err() {
+        let wire = framing::encode(&sealed);
+        if let Err(e) = stream.write_all(&wire) {
+            log::info!("writer: write failed after {frames} frames ({bytes} bytes): {e}");
             return;
         }
+        frames += 1;
+        bytes += wire.len() as u64;
     }
+    log::info!("writer: closed after {frames} frames ({bytes} bytes)");
 }
 
 #[cfg(test)]

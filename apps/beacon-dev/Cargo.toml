@@ -7,8 +7,11 @@ description = "Development host: the real host engine with synthetic frames and 
 publish = false
 
 [dependencies]
-beacon-host-core = { path = "../../crates/beacon-host-core" }
+beacon-host-core = { path = "../../crates/beacon-host-core", features = ["rtc"] }
 openh264 = "0.9"
 serde_json = "1"
 log = "0.4"
 hex = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+phoros-core = { path = "../../../phoros/Core/phoros-core", features = ["rust-crypto"] }

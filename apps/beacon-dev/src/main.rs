@@ -65,6 +65,11 @@ impl HostDelegate for Dev {
     fn hide_code(&self) {}
     fn session_started(&self, s: SessionId, info: &SessionInfo) {
         println!("session {s} signed in: {} {:?} {:?}", info.device_id, info.video_codec, info.audio_codec);
+        if std::env::args().any(|a| a == "--audio") {
+            if let Some(h) = self.host.lock().unwrap().as_ref() {
+                h.send_control(Some(s), &ControlMessage::audio_format_changed(48000.0, 2));
+            }
+        }
     }
     fn session_ended(&self, s: SessionId) {
         println!("session {s} ended");
@@ -108,7 +113,16 @@ fn nal_type(nal: &[u8]) -> u8 {
     nal.get(off).map_or(0, |b| b & 0x1F)
 }
 
+struct StderrLog;
+impl log::Log for StderrLog {
+    fn enabled(&self, m: &log::Metadata) -> bool { m.level() <= log::Level::Info }
+    fn log(&self, r: &log::Record) { if self.enabled(r.metadata()) { eprintln!("{} {}: {}", r.level(), r.target(), r.args()); } }
+    fn flush(&self) {}
+}
+
 fn main() {
+    let _ = log::set_logger(&StderrLog);
+    log::set_max_level(log::LevelFilter::Info);
     let args: Vec<String> = std::env::args().collect();
     let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let port: u16 = arg("--port").and_then(|p| p.parse().ok()).unwrap_or(7979);
@@ -137,6 +151,28 @@ fn main() {
     };
     let host = Host::new(caps, store, dev.clone());
     *dev.host.lock().unwrap() = Some(host.clone());
+    if args.iter().any(|a| a == "--audio") {
+        // A 440 Hz tone as Float32 PCM, 10 ms chunks, like Beacon for Windows sends.
+        let h = host.clone();
+        std::thread::spawn(move || {
+            let (mut seq, mut phase) = (0u32, 0f32);
+            loop {
+                std::thread::sleep(Duration::from_millis(10));
+                if h.signed_in_count() == 0 {
+                    continue;
+                }
+                let mut bytes = Vec::with_capacity(480 * 8);
+                for _ in 0..480 {
+                    let v = (phase * std::f32::consts::TAU).sin() * 0.2;
+                    phase = (phase + 440.0 / 48000.0) % 1.0;
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                h.broadcast_audio(AudioCodec::PcmF32le, seq, h.now_micros(), &bytes);
+                seq = seq.wrapping_add(1);
+            }
+        });
+    }
     let addr = host.listen(format!("0.0.0.0:{port}").parse().unwrap()).expect("listen");
     println!("beacon-dev listening on {addr}, native {}x{}", native.0, native.1);
 
