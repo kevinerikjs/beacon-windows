@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/phoros-wire", "crates/beacon-host-core"]
+members = ["crates/phoros-wire", "crates/beacon-host-core", "apps/beacon-dev"]
 
 [workspace.package]
 edition = "2021"
