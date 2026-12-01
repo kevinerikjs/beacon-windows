@@ -20,11 +20,15 @@ mod logging;
 #[cfg(windows)]
 mod mf;
 #[cfg(windows)]
+mod state;
+#[cfg(windows)]
 mod store;
 #[cfg(windows)]
 mod ui;
 #[cfg(windows)]
 mod video;
+#[cfg(windows)]
+mod windows_list;
 
 #[cfg(windows)]
 fn main() {

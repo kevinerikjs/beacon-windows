@@ -36,6 +36,17 @@ pub struct Latest {
     pub frame: Mutex<Option<Frame>>,
 }
 
+/// The WinRT Direct3D device is agile (usable from any thread); the crate just can't say so.
+struct AgileDevice(IDirect3DDevice);
+unsafe impl Send for AgileDevice {}
+unsafe impl Sync for AgileDevice {}
+impl AgileDevice {
+    // A method, so closures capture the whole wrapper rather than the field inside it.
+    fn device(&self) -> &IDirect3DDevice {
+        &self.0
+    }
+}
+
 pub struct Capture {
     _pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
@@ -73,17 +84,33 @@ fn create_device() -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)>
     })
 }
 
-pub fn start(latest: Arc<Latest>) -> windows::core::Result<Capture> {
+/// Starts capturing the primary monitor (`window` None) or one window. `on_closed` runs when
+/// the captured window goes away, so the app can return to the full screen.
+pub fn start(latest: Arc<Latest>, window: Option<u32>, on_closed: Box<dyn Fn() + Send + Sync>) -> windows::core::Result<Capture> {
     let (device, context) = create_device()?;
     let dxgi: IDXGIDevice = device.cast()?;
     let d3d: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
-    let monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
     let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-    let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor)? };
+    let item: GraphicsCaptureItem = match window {
+        Some(id) => unsafe { interop.CreateForWindow(crate::windows_list::hwnd_from_id(id))? },
+        None => {
+            let monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+            unsafe { interop.CreateForMonitor(monitor)? }
+        }
+    };
     let size = item.Size()?;
-    log::info!("capturing the primary monitor, {}x{}", size.Width, size.Height);
+    match window {
+        Some(id) => log::info!("capturing window {id:#x} \"{}\", {}x{}", crate::windows_list::title_of(crate::windows_list::hwnd_from_id(id)), size.Width, size.Height),
+        None => log::info!("capturing the primary monitor, {}x{}", size.Width, size.Height),
+    }
+    item.Closed(&TypedEventHandler::new(move |_, _| {
+        on_closed();
+        Ok(())
+    }))?;
 
     let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size)?;
+    let pool_size = Mutex::new(size);
+    let d3d_for_recreate = AgileDevice(d3d.clone());
     let session = pool.CreateCaptureSession(&item)?;
     let _ = session.SetIsCursorCaptureEnabled(true);
     // Windows 11: no yellow border around the captured screen. Older builds lack it.
@@ -94,6 +121,15 @@ pub fn start(latest: Arc<Latest>) -> windows::core::Result<Capture> {
     pool.FrameArrived(&TypedEventHandler::new(move |pool: windows::core::Ref<Direct3D11CaptureFramePool>, _| {
         let Some(pool) = pool.as_ref() else { return Ok(()) };
         let frame = pool.TryGetNextFrame()?;
+        // A window that changed size: the pool follows from the next frame on.
+        let content = frame.ContentSize()?;
+        {
+            let mut current = pool_size.lock().unwrap();
+            if content.Width != current.Width || content.Height != current.Height {
+                *current = content;
+                pool.Recreate(d3d_for_recreate.device(), DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, content)?;
+            }
+        }
         let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
         let texture: ID3D11Texture2D = unsafe { access.GetInterface()? };
         let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -113,7 +149,7 @@ pub fn start(latest: Arc<Latest>) -> windows::core::Result<Capture> {
             *slot = Some((tex.unwrap(), desc.Width, desc.Height));
         }
         let (stage, w, h) = slot.as_ref().unwrap();
-        let (w, h) = (*w as usize, *h as usize);
+        let (w, h) = ((*w as usize).min(content.Width.max(1) as usize), (*h as usize).min(content.Height.max(1) as usize));
         unsafe { context.CopyResource(stage, &texture) };
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe { context.Map(stage, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };

@@ -142,6 +142,46 @@ fn main() {
     }
     println!("in {seconds} s: {ps} parameter sets, {frames} frames ({keyframes} keyframes), {audio} audio chunks");
 
+    if std::env::var_os("FAKE_WINDOWS").is_some() {
+        link.send(&ControlMessage::new("window_list_request", None).encode());
+        let mut chosen: Option<u64> = None;
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until && chosen.is_none() {
+            let Some(p) = link.packet() else { break };
+            if p.kind != PacketType::Control { continue }
+            if let Some(m) = ControlMessage::parse(&p.payload) {
+                if m.kind == "window_list" {
+                    let list = m.field("windows").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                    for w in &list { println!("window: {} | {} | {}", w["id"], w["app"], w["title"]); }
+                    let want = std::env::var("FAKE_WINDOW_APP").unwrap_or_else(|_| "Notepad".into()).to_lowercase();
+                    chosen = list.iter().find(|w| w["app"].as_str().unwrap_or("").to_lowercase().contains(&want)).and_then(|w| w["id"].as_u64());
+                    break;
+                }
+            }
+        }
+        if let Some(id) = chosen {
+            link.send(&ControlMessage::new("window_select_request", Some(serde_json::json!({ "windowID": id }))).encode());
+            let until = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < until {
+                let Some(p) = link.packet() else { break };
+                if p.kind == PacketType::Control {
+                    if let Some(m) = ControlMessage::parse(&p.payload) {
+                        if m.kind == "capture_mode_changed" { println!("capture mode: {}", m.payload.unwrap_or_default()); }
+                    }
+                }
+            }
+            link.send(&ControlMessage::new("viewport_lock_request", Some(serde_json::json!({ "locked": true, "x": 0.25, "y": 0.25, "width": 0.5, "height": 0.5 }))).encode());
+            std::thread::sleep(Duration::from_millis(1500));
+            link.send(&ControlMessage::new("viewport_lock_request", Some(serde_json::json!({ "locked": false }))).encode());
+            std::thread::sleep(Duration::from_millis(800));
+            link.send(&ControlMessage::new("window_select_request", Some(serde_json::json!({ "windowID": 0 }))).encode());
+            std::thread::sleep(Duration::from_millis(1500));
+            println!("window test done");
+        } else {
+            println!("no matching window in the list");
+        }
+    }
+
     let tap = serde_json::json!({ "key": "play_pause", "click": { "x": 0.33, "y": 0.97, "button": "left" } });
     link.send(&ControlMessage::new("media_key", Some(tap)).encode());
     std::thread::sleep(Duration::from_millis(1500));

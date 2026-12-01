@@ -2,7 +2,7 @@
 
 use crate::capture::{self, primary_monitor_rect, Latest};
 use crate::store::DpapiStore;
-use crate::{audio, discovery, input, logging, ui, video};
+use crate::{audio, discovery, input, logging, state, ui, video, windows_list};
 use beacon_host_core::phoros_wire::message::ControlMessage;
 use beacon_host_core::phoros_wire::packet::{AudioCodec, ControllerReport, VideoCodec};
 use beacon_host_core::phoros_wire::pairing::HostCapabilities;
@@ -15,11 +15,70 @@ struct App {
     host: Mutex<Option<Arc<Host>>>,
     video: Arc<video::VideoControl>,
     audio_format: Arc<Mutex<Option<audio::AudioFormat>>>,
+    latest: Arc<Latest>,
+    capture: Mutex<Option<capture::Capture>>,
+    me: std::sync::OnceLock<std::sync::Weak<App>>,
 }
 
 impl App {
     fn host(&self) -> Option<Arc<Host>> {
         self.host.lock().unwrap().clone()
+    }
+
+    /// Streams the full primary monitor (`None`) or one window. Falls back to the monitor
+    /// when the window can't be captured.
+    fn switch_capture(&self, window: Option<u32>) -> bool {
+        if let Some(id) = window {
+            if !windows_list::is_window(id) {
+                return false;
+            }
+            windows_list::raise(id); // a minimised window has nothing to capture
+        }
+        let weak = self.me.get().cloned().unwrap_or_default();
+        let on_closed: Box<dyn Fn() + Send + Sync> = Box::new(move || {
+            let weak = weak.clone();
+            // Not on the capture thread: switching drops the session that is calling us.
+            let _ = std::thread::spawn(move || {
+                if let Some(app) = weak.upgrade() {
+                    log::info!("the streamed window closed, back to the full screen");
+                    app.switch_capture(None);
+                    app.broadcast_capture_mode(None);
+                }
+            });
+        });
+        drop(self.capture.lock().unwrap().take());
+        match capture::start(self.latest.clone(), window, on_closed) {
+            Ok(c) => {
+                *self.capture.lock().unwrap() = Some(c);
+                state::set_window(window);
+                self.video.keyframe.store(true, Ordering::SeqCst);
+                true
+            }
+            Err(e) => {
+                log::error!("capture failed to start: {e}");
+                if window.is_some() {
+                    self.switch_capture(None);
+                }
+                false
+            }
+        }
+    }
+
+    fn capture_mode(&self) -> ControlMessage {
+        match state::get().window {
+            Some(id) => {
+                let info = windows_list::list().into_iter().find(|w| w.id == id);
+                let (title, app) = info.map(|w| (w.title, w.app)).unwrap_or_default();
+                ControlMessage::capture_mode_changed(Some((id as u64, &title, &app)))
+            }
+            None => ControlMessage::capture_mode_changed(None),
+        }
+    }
+
+    fn broadcast_capture_mode(&self, session: Option<SessionId>) {
+        if let Some(h) = self.host() {
+            h.send_control(session, &self.capture_mode());
+        }
     }
 }
 
@@ -48,6 +107,7 @@ impl HostDelegate for App {
             let preset = self.video.preset.lock().unwrap().clone();
             host.send_control(Some(session), &ControlMessage::quality_changed(&preset));
         }
+        self.broadcast_capture_mode(Some(session));
     }
 
     fn session_ended(&self, session: SessionId) {
@@ -67,6 +127,27 @@ impl HostDelegate for App {
                 }
             }
             "media_key" => input::media_key(m),
+            "window_list_request" => {
+                let list: Vec<(u64, String, String)> = windows_list::list().into_iter().map(|w| (w.id as u64, w.title, w.app)).collect();
+                if let Some(h) = self.host() {
+                    h.send_control(Some(session), &ControlMessage::window_list(&list));
+                }
+            }
+            "window_select_request" => {
+                let id = m.field("windowID").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                let target = (id != 0).then_some(id);
+                log::info!("session {session} selects {}", if id == 0 { "the full screen".to_string() } else { format!("window {id:#x}") });
+                if !self.switch_capture(target) && target.is_some() {
+                    log::warn!("window {id:#x} could not be captured");
+                }
+                self.broadcast_capture_mode(None);
+            }
+            "viewport_lock_request" => {
+                let locked = m.field("locked").and_then(|v| v.as_bool()).unwrap_or(false);
+                let f = |k: &str, d: f64| m.field(k).and_then(|v| v.as_f64()).unwrap_or(d);
+                state::set_crop(locked.then(|| [f("x", 0.0), f("y", 0.0), f("width", 1.0), f("height", 1.0)]));
+                self.video.keyframe.store(true, Ordering::SeqCst);
+            }
             "video_resume" | "stream_request" => self.video.keyframe.store(true, Ordering::SeqCst),
             // Pausing is the client's choice; the encoder keeps running for other clients.
             "audio_enable_request" => {}
@@ -107,6 +188,7 @@ pub fn run() {
         device_name: Some(discovery::computer_name()),
         remote_hosts: discovery::tailscale_addresses(),
         supports_pointer: true,
+        supports_window_selection: true,
         supports_audio_toggle: true,
         controls: crate::controls::default_layout(),
         maximum_video_dimension: Some(w.max(h) as u32),
@@ -114,20 +196,24 @@ pub fn run() {
         audio_codecs: vec![AudioCodec::PcmF32le],
         ..Default::default()
     };
-    let app = Arc::new(App { host: Mutex::new(None), video: video::VideoControl::new(), audio_format: Arc::new(Mutex::new(None)) });
+    let latest = Arc::new(Latest::default());
+    let app = Arc::new(App {
+        host: Mutex::new(None),
+        video: video::VideoControl::new(),
+        audio_format: Arc::new(Mutex::new(None)),
+        latest: latest.clone(),
+        capture: Mutex::new(None),
+        me: std::sync::OnceLock::new(),
+    });
+    let _ = app.me.set(Arc::downgrade(&app));
     let host = Host::new(caps, store.clone(), app.clone());
     // UDP media (rtc2) on by default; BEACON_NO_UDP=1 keeps everything on TCP.
     host.offer_rtc.store(std::env::var_os("BEACON_NO_UDP").is_none(), std::sync::atomic::Ordering::Relaxed);
     *app.host.lock().unwrap() = Some(host.clone());
 
-    let latest = Arc::new(Latest::default());
-    let _capture = match capture::start(latest.clone()) {
-        Ok(c) => Some(c),
-        Err(e) => {
-            log::error!("screen capture failed to start: {e} (is Beacon running in the signed-in desktop session?)");
-            None
-        }
-    };
+    if !app.switch_capture(None) {
+        log::error!("screen capture failed to start (is Beacon running in the signed-in desktop session?)");
+    }
     match host.listen(format!("0.0.0.0:{DEFAULT_PORT}").parse().unwrap()) {
         Ok(addr) => log::info!("listening on {addr}"),
         Err(e) => {
@@ -147,6 +233,6 @@ pub fn run() {
         std::thread::Builder::new().name("beacon-video".into()).spawn(move || video::run(host, latest, control)).ok();
     }
     // Keep capture and Bonjour alive for the life of the process.
-    let _keep = (_capture, _mdns);
+    let _keep = _mdns;
     ui::run(host, store);
 }

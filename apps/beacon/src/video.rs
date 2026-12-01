@@ -62,6 +62,21 @@ pub fn frame_size(sw: usize, sh: usize, preset: &str) -> (usize, usize) {
     (snap(sw as f64 * scale), snap(sh as f64 * scale))
 }
 
+/// The viewport-locked part of a frame (x, y, width, height in 0...1), as its own frame.
+fn crop(frame: &Frame, c: [f64; 4]) -> Frame {
+    let (fw, fh) = (frame.width, frame.height);
+    let x0 = ((c[0] * fw as f64) as usize).min(fw.saturating_sub(16));
+    let y0 = ((c[1] * fh as f64) as usize).min(fh.saturating_sub(16));
+    let w = ((c[2] * fw as f64) as usize).clamp(16, fw - x0);
+    let h = ((c[3] * fh as f64) as usize).clamp(16, fh - y0);
+    let mut out = vec![0u8; w * h * 4];
+    for row in 0..h {
+        let src = ((y0 + row) * fw + x0) * 4;
+        out[row * w * 4..(row + 1) * w * 4].copy_from_slice(&frame.bgra[src..src + w * 4]);
+    }
+    Frame { width: w, height: h, bgra: std::sync::Arc::new(out), sequence: frame.sequence }
+}
+
 /// BGRA (any size) to I420 at `dw` x `dh`, nearest-neighbour scaling.
 fn bgra_to_i420(f: &Frame, dw: usize, dh: usize) -> Vec<u8> {
     let (sw, sh) = (f.width, f.height);
@@ -157,6 +172,7 @@ pub fn run(host: Arc<Host>, latest: Arc<Latest>, control: Arc<VideoControl>) {
     let (mut size, mut src_size) = ((0usize, 0usize), (0usize, 0usize));
     let mut fps = 30.0;
     let mut last_seq = 0u64;
+    let mut last_lock: Option<[f64; 4]> = None;
     let mut last_ps: Vec<u8> = vec![];
     let mut frame_number = 0u32;
     let mut last_sent = Instant::now() - Duration::from_secs(10);
@@ -171,6 +187,15 @@ pub fn run(host: Arc<Host>, latest: Arc<Latest>, control: Arc<VideoControl>) {
             continue;
         }
         let Some(frame) = latest.frame.lock().unwrap().clone() else { continue };
+        let lock = crate::state::get().crop;
+        let frame = match lock {
+            Some(c) => crop(&frame, c),
+            None => frame,
+        };
+        if lock != last_lock {
+            last_lock = lock;
+            control.keyframe.store(true, Ordering::SeqCst);
+        }
         let preset = control.preset.lock().unwrap().clone();
         if control.restart.swap(false, Ordering::SeqCst) || encoder.is_none() || src_size != (frame.width, frame.height) {
             src_size = (frame.width, frame.height);

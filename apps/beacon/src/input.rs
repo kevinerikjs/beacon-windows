@@ -2,7 +2,6 @@
 //! the streamed screen, typed text, single keystrokes with modifiers, special keys and media
 //! keys. Beam sends macOS modifier masks; ⌘ and ⌃ become Ctrl, ⌥ becomes Alt.
 
-use crate::capture::primary_monitor_rect;
 use beacon_host_core::phoros_wire::message::ControlMessage;
 use serde_json::Value;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -107,16 +106,29 @@ fn special_key(name: &str) -> Option<VIRTUAL_KEY> {
     })
 }
 
-/// Normalised point on the streamed screen (the whole primary monitor) to SendInput's
-/// absolute virtual-desktop coordinates (0…65535).
+/// Normalised point on the frame the phone shows to SendInput's absolute virtual-desktop
+/// coordinates (0…65535): undoes the viewport lock, then the window or monitor position.
 fn absolute(nx: f64, ny: f64) -> (i32, i32) {
-    let (left, top, w, h) = primary_monitor_rect();
-    let px = left as f64 + nx.clamp(0.0, 1.0) * (w - 1) as f64;
-    let py = top as f64 + ny.clamp(0.0, 1.0) * (h - 1) as f64;
+    let st = crate::state::get();
+    let (mut sx, mut sy) = (nx.clamp(0.0, 1.0), ny.clamp(0.0, 1.0));
+    if let Some([cx, cy, cw, ch]) = st.crop {
+        sx = cx + sx * cw;
+        sy = cy + sy * ch;
+    }
+    let (left, top, w, h) = crate::state::source_rect();
+    let px = left as f64 + sx * (w - 1).max(0) as f64;
+    let py = top as f64 + sy * (h - 1).max(0) as f64;
     let (vx, vy, vw, vh) = unsafe {
         (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN))
     };
     (((px - vx as f64) * 65535.0 / (vw - 1).max(1) as f64) as i32, ((py - vy as f64) * 65535.0 / (vh - 1).max(1) as f64) as i32)
+}
+
+/// In window mode a click must land on the streamed window, not whatever covers it.
+fn raise_streamed_window() {
+    if let Some(id) = crate::state::get().window {
+        crate::windows_list::raise(id);
+    }
 }
 
 fn move_to(nx: f64, ny: f64) -> INPUT {
@@ -151,6 +163,7 @@ pub fn media_key(msg: &ControlMessage) {
         let (x, y) = (num(click, "x").unwrap_or(0.5), num(click, "y").unwrap_or(0.5));
         let (down, up) = buttons(click.get("button").and_then(Value::as_str).unwrap_or("left"));
         // count 2 or 3 is the 2nd or 3rd click of a series: Windows counts the series itself.
+        raise_streamed_window();
         send(&[move_to(x, y), mouse(down, 0, 0, 0), mouse(up, 0, 0, 0)]);
         return;
     }
@@ -158,7 +171,10 @@ pub fn media_key(msg: &ControlMessage) {
         let (x, y) = (num(ptr, "x").unwrap_or(0.5), num(ptr, "y").unwrap_or(0.5));
         let (down, up) = buttons(ptr.get("button").and_then(Value::as_str).unwrap_or("left"));
         match ptr.get("phase").and_then(Value::as_str).unwrap_or("") {
-            "down" => send(&[move_to(x, y), mouse(down, 0, 0, 0)]),
+            "down" => {
+                raise_streamed_window();
+                send(&[move_to(x, y), mouse(down, 0, 0, 0)])
+            }
             "move" => send(&[move_to(x, y)]),
             "up" => send(&[move_to(x, y), mouse(up, 0, 0, 0)]),
             "scroll" => {
