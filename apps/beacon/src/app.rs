@@ -1,0 +1,136 @@
+//! Wires the host engine to capture, encoding, audio, input and discovery.
+
+use crate::capture::{self, primary_monitor_rect, Latest};
+use crate::store::DpapiStore;
+use crate::{audio, discovery, input, logging, video};
+use beacon_host_core::phoros_wire::message::ControlMessage;
+use beacon_host_core::phoros_wire::packet::{AudioCodec, ControllerReport, VideoCodec};
+use beacon_host_core::phoros_wire::pairing::HostCapabilities;
+use beacon_host_core::phoros_wire::DEFAULT_PORT;
+use beacon_host_core::{Host, HostDelegate, SessionId, SessionInfo};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+struct App {
+    host: Mutex<Option<Arc<Host>>>,
+    video: Arc<video::VideoControl>,
+    audio_format: Arc<Mutex<Option<audio::AudioFormat>>>,
+}
+
+impl App {
+    fn host(&self) -> Option<Arc<Host>> {
+        self.host.lock().unwrap().clone()
+    }
+}
+
+impl HostDelegate for App {
+    fn show_code(&self, device_name: &str, code: &str) {
+        // The pairing window comes with the tray UI; until then the code goes to the log
+        // and to pairing-code.txt (read by the test scripts).
+        log::info!("pairing code for {device_name}: {code}");
+        let _ = std::fs::write(logging::data_dir().join("pairing-code.txt"), code);
+    }
+
+    fn hide_code(&self) {
+        let _ = std::fs::remove_file(logging::data_dir().join("pairing-code.txt"));
+    }
+
+    fn session_started(&self, session: SessionId, info: &SessionInfo) {
+        log::info!("session {session} signed in from {} ({:?}, {:?})", info.peer, info.video_codec, info.audio_codec);
+        if let (Some(host), Some(f)) = (self.host(), self.audio_format.lock().unwrap().as_ref()) {
+            host.send_control(Some(session), &ControlMessage::audio_format_changed(f.sample_rate as f64, f.channels));
+        }
+        if let Some(host) = self.host() {
+            let preset = self.video.preset.lock().unwrap().clone();
+            host.send_control(Some(session), &ControlMessage::quality_changed(&preset));
+        }
+    }
+
+    fn session_ended(&self, session: SessionId) {
+        log::info!("session {session} ended");
+    }
+
+    fn control(&self, session: SessionId, m: &ControlMessage) {
+        match m.kind.as_str() {
+            "quality_request" => {
+                if let Some(p) = m.field("preset").and_then(|v| v.as_str()) {
+                    log::info!("session {session} asks for {p}");
+                    *self.video.preset.lock().unwrap() = p.to_string();
+                    self.video.restart.store(true, Ordering::SeqCst);
+                    if let Some(h) = self.host() {
+                        h.send_control(None, &ControlMessage::quality_changed(p));
+                    }
+                }
+            }
+            "media_key" => input::media_key(m),
+            "video_resume" | "stream_request" => self.video.keyframe.store(true, Ordering::SeqCst),
+            other => log::info!("session {session}: {other} (not handled yet)"),
+        }
+    }
+
+    fn controller(&self, _s: SessionId, _attached: bool, _r: &ControllerReport) {}
+
+    fn keyframe_needed(&self) {
+        self.video.keyframe.store(true, Ordering::SeqCst);
+    }
+}
+
+pub fn run() {
+    logging::init();
+    unsafe {
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED);
+    }
+    if std::env::args().any(|a| a == "--forget-all") {
+        DpapiStore::open(logging::data_dir().join("paired-devices.json")).forget_all();
+        log::info!("forgot every paired device");
+        return;
+    }
+    let store = Arc::new(DpapiStore::open(logging::data_dir().join("paired-devices.json")));
+    #[cfg(feature = "dev-harness")]
+    {
+        use beacon_host_core::PairingStore;
+        let secret: [u8; 32] = hex::decode("5e1f2a9c4d7b3e6a8f0c1d2e3b4a5968778695a4b3c2d1e0f1e2d3c4b5a69788").unwrap().try_into().unwrap();
+        store.store("harness-client", "latency harness", secret);
+        log::warn!("TEST BUILD: the latency harness client is pre-paired");
+    }
+    log::info!("Beacon for Windows {} starting, {} paired device(s)", env!("CARGO_PKG_VERSION"), store.count());
+
+    let (_, _, w, h) = primary_monitor_rect();
+    let caps = HostCapabilities {
+        device_name: Some(discovery::computer_name()),
+        remote_hosts: discovery::tailscale_addresses(),
+        supports_pointer: true,
+        maximum_video_dimension: Some(w.max(h) as u32),
+        video_codecs: vec![VideoCodec::H264],
+        audio_codecs: vec![AudioCodec::PcmF32le],
+        ..Default::default()
+    };
+    let app = Arc::new(App { host: Mutex::new(None), video: video::VideoControl::new(), audio_format: Arc::new(Mutex::new(None)) });
+    let host = Host::new(caps, store, app.clone());
+    *app.host.lock().unwrap() = Some(host.clone());
+
+    let latest = Arc::new(Latest::default());
+    let _capture = match capture::start(latest.clone()) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            log::error!("screen capture failed to start: {e} (is Beacon running in the signed-in desktop session?)");
+            None
+        }
+    };
+    match host.listen(format!("0.0.0.0:{DEFAULT_PORT}").parse().unwrap()) {
+        Ok(addr) => log::info!("listening on {addr}"),
+        Err(e) => {
+            log::error!("cannot listen on port {DEFAULT_PORT}: {e}");
+            return;
+        }
+    }
+    let _mdns = discovery::advertise(DEFAULT_PORT);
+
+    let running = Arc::new(AtomicBool::new(true));
+    {
+        let (host, running, fmt) = (host.clone(), running.clone(), app.audio_format.clone());
+        std::thread::Builder::new().name("beacon-audio".into()).spawn(move || audio::run(host, running, fmt)).ok();
+    }
+    video::run(host, latest, app.video.clone());
+}

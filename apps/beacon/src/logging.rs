@@ -1,0 +1,40 @@
+//! A small logger: %APPDATA%\Beacon\beacon.log and stderr.
+
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+pub fn data_dir() -> PathBuf {
+    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    let dir = base.join("Beacon");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+struct Logger(Mutex<Option<File>>);
+
+impl log::Log for Logger {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= log::Level::Info
+    }
+    fn log(&self, r: &log::Record) {
+        if !self.enabled(r.metadata()) {
+            return;
+        }
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+        let line = format!("{secs:.3} {} {}: {}\n", r.level(), r.target(), r.args());
+        eprint!("{line}");
+        if let Some(f) = self.0.lock().unwrap().as_mut() {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+    fn flush(&self) {}
+}
+
+pub fn init() {
+    let file = OpenOptions::new().create(true).append(true).open(data_dir().join("beacon.log")).ok();
+    let logger = Box::leak(Box::new(Logger(Mutex::new(file))));
+    let _ = log::set_logger(logger);
+    log::set_max_level(log::LevelFilter::Info);
+}

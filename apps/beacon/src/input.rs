@@ -1,0 +1,209 @@
+//! Plays Beam's input back with SendInput: taps, drags and scrolling at normalised points on
+//! the streamed screen, typed text, single keystrokes with modifiers, special keys and media
+//! keys. Beam sends macOS modifier masks; ⌘ and ⌃ become Ctrl, ⌥ becomes Alt.
+
+use crate::capture::primary_monitor_rect;
+use beacon_host_core::phoros_wire::message::ControlMessage;
+use serde_json::Value;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};
+
+// Carbon modifier bits, as Beam sends them.
+const CMD: u64 = 0x100;
+const SHIFT: u64 = 0x200;
+const OPTION: u64 = 0x800;
+const CONTROL: u64 = 0x1000;
+
+fn send(inputs: &[INPUT]) {
+    if !inputs.is_empty() {
+        unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+    }
+}
+
+fn mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: i32) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dy, mouseData: data as u32, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+    }
+}
+
+fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
+    let mut flags = KEYBD_EVENT_FLAGS(0);
+    if up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } } }
+}
+
+fn unicode(unit: u16, up: bool) -> INPUT {
+    let mut flags = KEYEVENTF_UNICODE;
+    if up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0), wScan: unit, dwFlags: flags, time: 0, dwExtraInfo: 0 } } }
+}
+
+fn tap(vk: VIRTUAL_KEY) {
+    send(&[key(vk, false), key(vk, true)]);
+}
+
+fn type_text(text: &str) {
+    let mut v = vec![];
+    for unit in text.encode_utf16() {
+        if unit == '\n' as u16 {
+            v.push(key(VK_RETURN, false));
+            v.push(key(VK_RETURN, true));
+        } else {
+            v.push(unicode(unit, false));
+            v.push(unicode(unit, true));
+        }
+    }
+    send(&v);
+}
+
+fn modifier_keys(mask: u64) -> Vec<VIRTUAL_KEY> {
+    let mut v = vec![];
+    if mask & (CMD | CONTROL) != 0 {
+        v.push(VK_CONTROL);
+    }
+    if mask & SHIFT != 0 {
+        v.push(VK_SHIFT);
+    }
+    if mask & OPTION != 0 {
+        v.push(VK_MENU);
+    }
+    v
+}
+
+fn chord(mods: &[VIRTUAL_KEY], vk: VIRTUAL_KEY) {
+    let mut v: Vec<INPUT> = mods.iter().map(|m| key(*m, false)).collect();
+    v.push(key(vk, false));
+    v.push(key(vk, true));
+    v.extend(mods.iter().rev().map(|m| key(*m, true)));
+    send(&v);
+}
+
+fn special_key(name: &str) -> Option<VIRTUAL_KEY> {
+    Some(match name {
+        "escape" => VK_ESCAPE,
+        "tab" => VK_TAB,
+        "leftArrow" => VK_LEFT,
+        "rightArrow" => VK_RIGHT,
+        "upArrow" => VK_UP,
+        "downArrow" => VK_DOWN,
+        "home" => VK_HOME,
+        "end" => VK_END,
+        "pageUp" => VK_PRIOR,
+        "pageDown" => VK_NEXT,
+        "forwardDelete" => VK_DELETE,
+        f if f.starts_with('f') => {
+            let n: u16 = f[1..].parse().ok()?;
+            if !(1..=12).contains(&n) {
+                return None;
+            }
+            VIRTUAL_KEY(VK_F1.0 + n - 1)
+        }
+        _ => return None,
+    })
+}
+
+/// Normalised point on the streamed screen (the whole primary monitor) to SendInput's
+/// absolute virtual-desktop coordinates (0…65535).
+fn absolute(nx: f64, ny: f64) -> (i32, i32) {
+    let (left, top, w, h) = primary_monitor_rect();
+    let px = left as f64 + nx.clamp(0.0, 1.0) * (w - 1) as f64;
+    let py = top as f64 + ny.clamp(0.0, 1.0) * (h - 1) as f64;
+    let (vx, vy, vw, vh) = unsafe {
+        (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN))
+    };
+    (((px - vx as f64) * 65535.0 / (vw - 1).max(1) as f64) as i32, ((py - vy as f64) * 65535.0 / (vh - 1).max(1) as f64) as i32)
+}
+
+fn move_to(nx: f64, ny: f64) -> INPUT {
+    let (x, y) = absolute(nx, ny);
+    mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, x, y, 0)
+}
+
+fn buttons(button: &str) -> (MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS) {
+    if button == "right" {
+        (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
+    } else {
+        (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
+    }
+}
+
+fn num(v: &Value, k: &str) -> Option<f64> {
+    v.get(k).and_then(Value::as_f64)
+}
+
+/// Handles one `media_key` message.
+pub fn media_key(msg: &ControlMessage) {
+    let Some(p) = msg.payload.as_ref() else { return };
+    if let Some(click) = p.get("click") {
+        let (x, y) = (num(click, "x").unwrap_or(0.5), num(click, "y").unwrap_or(0.5));
+        let (down, up) = buttons(click.get("button").and_then(Value::as_str).unwrap_or("left"));
+        // count 2 or 3 is the 2nd or 3rd click of a series: Windows counts the series itself.
+        send(&[move_to(x, y), mouse(down, 0, 0, 0), mouse(up, 0, 0, 0)]);
+        return;
+    }
+    if let Some(ptr) = p.get("pointer") {
+        let (x, y) = (num(ptr, "x").unwrap_or(0.5), num(ptr, "y").unwrap_or(0.5));
+        let (down, up) = buttons(ptr.get("button").and_then(Value::as_str).unwrap_or("left"));
+        match ptr.get("phase").and_then(Value::as_str).unwrap_or("") {
+            "down" => send(&[move_to(x, y), mouse(down, 0, 0, 0)]),
+            "move" => send(&[move_to(x, y)]),
+            "up" => send(&[move_to(x, y), mouse(up, 0, 0, 0)]),
+            "scroll" => {
+                // Points to wheel units: a notch (120) is about 40 points of content.
+                let dy = num(ptr, "dy").unwrap_or(0.0);
+                let dx = num(ptr, "dx").unwrap_or(0.0);
+                let mut v = vec![move_to(x, y)];
+                if dy != 0.0 {
+                    v.push(mouse(MOUSEEVENTF_WHEEL, 0, 0, (dy * 3.0) as i32));
+                }
+                if dx != 0.0 {
+                    v.push(mouse(MOUSEEVENTF_HWHEEL, 0, 0, (-dx * 3.0) as i32));
+                }
+                send(&v);
+            }
+            _ => {}
+        }
+        return;
+    }
+    let mods = modifier_keys(p.get("keystrokeModifiers").and_then(Value::as_u64).unwrap_or(0));
+    if let Some(name) = p.get("specialKey").and_then(Value::as_str) {
+        if let Some(vk) = special_key(name) {
+            chord(&mods, vk);
+        }
+        return;
+    }
+    if let Some(text) = p.get("text").and_then(Value::as_str) {
+        type_text(text);
+        tap(VK_RETURN);
+        return;
+    }
+    if let Some(ks) = p.get("keystroke").and_then(Value::as_str) {
+        match ks {
+            "\n" => chord(&mods, VK_RETURN),
+            "\u{8}" => chord(&mods, VK_BACK),
+            s if !mods.is_empty() && s.chars().count() == 1 => {
+                // A shortcut like ⌘C: press the real key so applications see Ctrl+C.
+                let ch = s.chars().next().unwrap();
+                let scan = unsafe { VkKeyScanW(ch as u16) };
+                if scan != -1 {
+                    chord(&mods, VIRTUAL_KEY((scan & 0xFF) as u16));
+                }
+            }
+            s => type_text(s),
+        }
+        return;
+    }
+    match p.get("key").and_then(Value::as_str).unwrap_or("") {
+        "play_pause" => tap(VK_MEDIA_PLAY_PAUSE),
+        "next" => tap(VK_MEDIA_NEXT_TRACK),
+        "previous" => tap(VK_MEDIA_PREV_TRACK),
+        "seek_forward" => tap(VK_RIGHT),
+        "seek_backward" => tap(VK_LEFT),
+        _ => {}
+    }
+}

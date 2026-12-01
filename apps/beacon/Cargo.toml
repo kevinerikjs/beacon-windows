@@ -1,0 +1,54 @@
+[package]
+name = "beacon"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Beacon for Windows: streams this PC's screen and sound to Beam."
+publish = false
+
+[[bin]]
+name = "beacon"
+path = "src/main.rs"
+
+[features]
+# Test builds only: pre-pairs the Phoros latency harness client (a published test secret).
+# Never enable for a release.
+dev-harness = []
+
+[dependencies]
+beacon-host-core = { path = "../../crates/beacon-host-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+hex = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+openh264 = "0.9"
+mdns-sd = "0.22"
+if-addrs = "0.13"
+windows = { version = "0.61", features = [
+  "Foundation",
+  "Graphics_Capture",
+  "Graphics_DirectX",
+  "Graphics_DirectX_Direct3D11",
+  "Win32_Foundation",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Gdi",
+  "Win32_System_WinRT",
+  "Win32_System_WinRT_Direct3D11",
+  "Win32_System_WinRT_Graphics_Capture",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Variant",
+  "Win32_Media_Audio",
+  "Win32_Media_KernelStreaming",
+  "Win32_Media_Multimedia",
+  "Win32_Security_Cryptography",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_HiDpi",
+  "Win32_System_SystemInformation",
+] }
