@@ -5,11 +5,13 @@
 <title>Welcome to Beacon</title>
 <link rel="stylesheet" href="beacon.css">
 <style>
-  /* Beacon's brand palette, dark only, like the Mac's onboarding. */
+  /* Beacon's brand palette (the Mac's onboarding), light or dark with Windows. */
   :root {
-    color-scheme: dark;
-    --amber: #f59e0b; --orange: #f97316; --bg: #0a0a0b; --surface: #111114; --card: #1e1e24;
-    --border: #2a2a33; --text: #f0f0f2; --text2: #8888a0;
+    --amber: #f59e0b; --orange: #f97316; --bg: #f6f6f8; --surface: #ffffff; --card: #efeff3;
+    --border: #e0e0e7; --text: #16161a; --text2: #6c6c80; --dim-num: rgba(108, 108, 128, 0.6);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #0a0a0b; --surface: #111114; --card: #1e1e24; --border: #2a2a33; --text: #f0f0f2; --text2: #8888a0; --dim-num: rgba(136, 136, 160, 0.5); }
   }
   html, body { background: var(--bg); color: var(--text); }
   body { position: relative; }
@@ -35,7 +37,7 @@
   .perm .d { font-size: 11.5px; color: var(--text2); line-height: 1.45; margin-top: 3px; }
   .enabled { color: var(--amber); font-size: 11.5px; font-weight: 500; padding: 6px 11px; border-radius: 7px; background: rgba(245, 158, 11, 0.12); border: 0.5px solid rgba(245, 158, 11, 0.25); display: inline-flex; gap: 5px; align-items: center; white-space: nowrap; }
   .enabled .icon { width: 10px; height: 10px; }
-  .ghost { font-size: 11.5px; font-weight: 500; color: rgba(240, 240, 242, 0.85); padding: 6px 11px; border-radius: 7px; background: var(--card); border: 0.5px solid var(--border); white-space: nowrap; }
+  .ghost { font-size: 11.5px; font-weight: 500; color: var(--text); opacity: 0.85; padding: 6px 11px; border-radius: 7px; background: var(--card); border: 0.5px solid var(--border); white-space: nowrap; }
   .cta { height: 44px; border-radius: 10px; border: 0; width: 100%; display: flex; align-items: center; justify-content: center; gap: 7px;
          font-size: 14.5px; font-weight: 600; color: #1a0e00; background: linear-gradient(90deg, var(--amber), var(--orange)); box-shadow: 0 3px 10px rgba(245, 158, 11, 0.35); }
   .cta .icon { width: 13px; height: 13px; }
@@ -48,8 +50,8 @@
   .circle .icon { width: 14px; height: 14px; }
   .steprow .t { font-size: 12.5px; font-weight: 600; }
   .steprow .d { font-size: 11.5px; color: var(--text2); line-height: 1.45; margin-top: 4px; }
-  .num { width: 18px; height: 18px; border-radius: 50%; background: var(--card); font: 700 10px var(--mono); color: rgba(136, 136, 160, 0.5); display: grid; place-content: center; flex: none; }
-  .store { margin-top: 6px; display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 500; color: rgba(240, 240, 242, 0.8); padding: 4px 9px; border-radius: 6px; background: var(--card); border: 0.5px solid var(--border); }
+  .num { width: 18px; height: 18px; border-radius: 50%; background: var(--card); font: 700 10px var(--mono); color: var(--dim-num); display: grid; place-content: center; flex: none; }
+  .store { margin-top: 6px; display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 500; color: var(--text); opacity: 0.85; padding: 4px 9px; border-radius: 6px; background: var(--card); border: 0.5px solid var(--border); }
   .store .icon { width: 10px; height: 10px; }
   .note { display: flex; gap: 8px; align-items: center; font-size: 11px; color: var(--text2); padding: 14px 0 0; }
   .note .icon { width: 11px; height: 11px; color: rgba(245, 158, 11, 0.7); }

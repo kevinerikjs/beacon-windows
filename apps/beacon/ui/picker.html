@@ -5,23 +5,28 @@
 <title>Beam a Specific Window</title>
 <link rel="stylesheet" href="beacon.css">
 <style>
-  html, body { background: linear-gradient(135deg, #17171c, #0f0f14); color: #fff; color-scheme: dark; }
+  :root { --bg1: #f4f4f7; --bg2: #e9e9ee; --fg: #16161a; --fg2: rgba(0, 0, 0, 0.55); --card1: rgba(0, 0, 0, 0.06); --card2: rgba(0, 0, 0, 0.02);
+           --hover1: rgba(0, 0, 0, 0.09); --hover2: rgba(0, 0, 0, 0.04); --shot: rgba(0, 0, 0, 0.07); --dim: rgba(0, 0, 0, 0.4); }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg1: #17171c; --bg2: #0f0f14; --fg: #fff; --fg2: rgba(255, 255, 255, 0.55); --card1: rgba(255, 255, 255, 0.09); --card2: rgba(255, 255, 255, 0.03);
+             --hover1: rgba(255, 255, 255, 0.13); --hover2: rgba(255, 255, 255, 0.05); --shot: rgba(0, 0, 0, 0.35); --dim: rgba(255, 255, 255, 0.45); }
+  }
+  html, body { background: linear-gradient(135deg, var(--bg1), var(--bg2)); color: var(--fg); }
   body { display: flex; flex-direction: column; gap: 18px; padding: 22px; }
   .top { display: flex; align-items: flex-start; }
   .top h1 { margin: 0; font-size: 24px; font-weight: 600; }
-  .top p { margin: 4px 0 0; color: rgba(255, 255, 255, 0.55); font-size: 13px; }
+  .top p { margin: 4px 0 0; color: var(--fg2); font-size: 13px; }
   .grid { flex: 1; overflow-y: auto; display: grid; grid-template-columns: 1fr 1fr; gap: 18px; align-content: start; padding-bottom: 12px; }
   .card { border: 0; border-radius: 14px; padding: 12px; text-align: left; color: inherit; display: flex; flex-direction: column; gap: 10px;
-          background: linear-gradient(135deg, rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.03)); }
-  .card:hover { background: linear-gradient(135deg, rgba(255, 255, 255, 0.13), rgba(255, 255, 255, 0.05)); }
+          background: linear-gradient(135deg, var(--card1), var(--card2)); }
+  .card:hover { background: linear-gradient(135deg, var(--hover1), var(--hover2)); }
   .card.active { background: linear-gradient(135deg, rgba(249, 115, 22, 0.35), rgba(249, 115, 22, 0.12)); }
-  .shot { height: 220px; border-radius: 14px; background: rgba(0, 0, 0, 0.35); display: grid; place-content: center; overflow: hidden; }
+  .shot { height: 220px; border-radius: 14px; background: var(--shot); display: grid; place-content: center; overflow: hidden; }
   .shot img { max-width: calc(100% - 20px); max-height: 200px; border-radius: 10px; object-fit: contain; display: block; margin: auto; }
   .shot .icon { width: 36px; height: 36px; color: var(--orange); }
-  .shot .icon.dim { width: 28px; height: 28px; color: rgba(255, 255, 255, 0.45); }
+  .shot .icon.dim { width: 28px; height: 28px; color: var(--dim); }
   .name { font-weight: 600; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .app { font-size: 11px; color: rgba(255, 255, 255, 0.55); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .btn { background: #3a3a3c; border-color: rgba(255, 255, 255, 0.12); color: #fff; }
+  .app { font-size: 11px; color: var(--fg2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 </style>
 </head>
 <body>

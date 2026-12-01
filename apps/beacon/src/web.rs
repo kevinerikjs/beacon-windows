@@ -198,9 +198,8 @@ fn dark_mode() -> bool {
 }
 
 fn apply_title_bar(hwnd: HWND) {
-    // The welcome and picker windows are dark whatever Windows uses, like on the Mac.
-    let always_dark = matches!(Page::from_hwnd(hwnd), Some(Page::Welcome | Page::Picker));
-    let dark: BOOL = (always_dark || dark_mode()).into();
+    // Every window follows Windows' light or dark app mode (Kevin, 2026-12-01).
+    let dark: BOOL = dark_mode().into();
     unsafe {
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, std::mem::size_of::<BOOL>() as u32);
     }
