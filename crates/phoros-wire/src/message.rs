@@ -91,6 +91,9 @@ pub struct PairingMessage {
     pub maximum_video_dimension: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_encryption: Option<bool>,
+    /// "windows" from Beacon for Windows; absent means macOS (package 1.8.0).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_platform: Option<String>,
 }
 
 impl PairingMessage {
@@ -120,6 +123,7 @@ impl PairingMessage {
             supports_pointer: None,
             maximum_video_dimension: None,
             supports_encryption: None,
+            host_platform: None,
         }
     }
 

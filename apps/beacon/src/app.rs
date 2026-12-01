@@ -190,6 +190,7 @@ pub fn run() {
     let caps = HostCapabilities {
         device_name: Some(discovery::computer_name()),
         remote_hosts: discovery::tailscale_addresses(),
+        host_platform: Some("windows".into()),
         supports_pointer: true,
         supports_window_selection: true,
         // Only with ViGEmBus installed (it needs x64 Windows).

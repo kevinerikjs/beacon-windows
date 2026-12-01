@@ -1,6 +1,6 @@
 //! Plays Beam's input back with SendInput: taps, drags and scrolling at normalised points on
 //! the streamed screen, typed text, single keystrokes with modifiers, special keys and media
-//! keys. Beam sends macOS modifier masks; ⌘ and ⌃ become Ctrl, ⌥ becomes Alt.
+//! keys. Beam sends macOS modifier masks: ⌘ becomes Ctrl, ⌥ Alt, ⌃ the Windows key.
 
 use beacon_host_core::phoros_wire::message::ControlMessage;
 use serde_json::Value;
@@ -60,10 +60,15 @@ fn type_text(text: &str) {
     send(&v);
 }
 
+/// Beam's key row labels these Ctrl, Alt, Win and Shift for a Windows host (hostPlatform):
+/// ⌘ is Ctrl, ⌥ is Alt, ⌃ is the Windows key.
 fn modifier_keys(mask: u64) -> Vec<VIRTUAL_KEY> {
     let mut v = vec![];
-    if mask & (CMD | CONTROL) != 0 {
+    if mask & CMD != 0 {
         v.push(VK_CONTROL);
+    }
+    if mask & CONTROL != 0 {
+        v.push(VK_LWIN);
     }
     if mask & SHIFT != 0 {
         v.push(VK_SHIFT);

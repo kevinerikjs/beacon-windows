@@ -27,6 +27,8 @@ pub struct HostCapabilities {
     pub supports_pointer: bool,
     pub maximum_video_dimension: Option<u32>,
     pub supports_encryption: bool,
+    /// "windows" for Beacon for Windows; None for a Mac.
+    pub host_platform: Option<String>,
     /// Video codecs this machine can encode, best first.
     pub video_codecs: Vec<VideoCodec>,
     /// Audio codecs this machine can encode, best first.
@@ -49,6 +51,7 @@ impl HostCapabilities {
         m.supports_pointer = flag(self.supports_pointer);
         m.maximum_video_dimension = self.maximum_video_dimension;
         m.supports_encryption = flag(self.supports_encryption);
+        m.host_platform = self.host_platform.clone();
         m
     }
 }
