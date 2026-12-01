@@ -4,7 +4,16 @@
 use mdns_sd::{ServiceDaemon, ServiceInfo};
 use std::net::{IpAddr, Ipv4Addr};
 
+/// The PC's "Device name" as Windows Settings shows it (System, About), with its own
+/// capitals, e.g. "Kevins-Gaming-PC". COMPUTERNAME is the old all-caps form of it.
 pub fn computer_name() -> String {
+    use windows::Win32::System::SystemInformation::{ComputerNamePhysicalDnsHostname, GetComputerNameExW};
+    let mut buf = [0u16; 256];
+    let mut len = buf.len() as u32;
+    let ok = unsafe { GetComputerNameExW(ComputerNamePhysicalDnsHostname, Some(windows::core::PWSTR(buf.as_mut_ptr())), &mut len) };
+    if ok.is_ok() && len > 0 {
+        return String::from_utf16_lossy(&buf[..len as usize]);
+    }
     std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".into())
 }
 
