@@ -48,6 +48,9 @@ fn capture_loop(host: &Host, running: &AtomicBool, format_out: &std::sync::Mutex
         host.send_control(None, &ControlMessage::audio_format_changed(rate as f64, 2));
 
         let chunk_frames = (rate / 100) as usize;
+        // AAC for clients that asked for it (Beam does), created on first need.
+        let mut aac: Option<crate::aac::AacEncoder> = None;
+        let mut aac_sequence = 0u32;
         let mut pending: Vec<f32> = Vec::with_capacity(chunk_frames * 4);
         let mut sequence = 0u32;
         let mut clock = Instant::now();
@@ -77,10 +80,25 @@ fn capture_loop(host: &Host, running: &AtomicBool, format_out: &std::sync::Mutex
                 pending.resize(chunk_frames * 2, 0.0);
             }
             while pending.len() >= chunk_frames * 2 {
-                let bytes: Vec<u8> = pending.drain(..chunk_frames * 2).flat_map(|s| s.to_le_bytes()).collect();
-                if host.signed_in_count() > 0 {
-                    host.broadcast_audio(AudioCodec::PcmF32le, sequence, host.now_micros(), &bytes);
+                let chunk: Vec<f32> = pending.drain(..chunk_frames * 2).collect();
+                let now = host.now_micros();
+                if host.wants_audio_codec(AudioCodec::PcmF32le) {
+                    let bytes: Vec<u8> = chunk.iter().flat_map(|s| s.to_le_bytes()).collect();
+                    host.broadcast_audio(AudioCodec::PcmF32le, sequence, now, &bytes);
                     sequence = sequence.wrapping_add(1);
+                }
+                if host.wants_audio_codec(AudioCodec::AacLc) {
+                    if aac.is_none() {
+                        aac = crate::aac::AacEncoder::new(rate, 128).map_err(|e| log::warn!("AAC encoder: {e}")).ok();
+                    }
+                    if let Some(enc) = aac.as_mut() {
+                        for unit in enc.encode(&chunk).unwrap_or_default() {
+                            host.broadcast_audio(AudioCodec::AacLc, aac_sequence, now, &unit);
+                            aac_sequence = aac_sequence.wrapping_add(1);
+                        }
+                    }
+                } else if aac.is_some() {
+                    aac = None; // nobody wants it: start fresh next time
                 }
                 clock = Instant::now();
             }

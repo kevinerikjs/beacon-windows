@@ -199,7 +199,8 @@ pub fn run() {
         controls: crate::controls::default_layout(),
         maximum_video_dimension: Some(w.max(h) as u32),
         video_codecs: vec![VideoCodec::H264],
-        audio_codecs: vec![AudioCodec::PcmF32le],
+        // AAC first when Windows' encoder works here (Beam asks for it first), PCM otherwise.
+        audio_codecs: if crate::aac::AacEncoder::new(48000, 128).is_ok() { vec![AudioCodec::AacLc, AudioCodec::PcmF32le] } else { vec![AudioCodec::PcmF32le] },
         ..Default::default()
     };
     let latest = Arc::new(Latest::default());

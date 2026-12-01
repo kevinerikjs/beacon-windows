@@ -76,6 +76,7 @@ struct Client {
     #[cfg(feature = "rtc")]
     rtc: Option<Arc<rtc::Rtc>>,
     video_codec: VideoCodec,
+    audio_codec: AudioCodec,
     signed_in: bool,
     wants_audio: bool,
     /// Dropping video until the next keyframe after a full queue.
@@ -173,13 +174,19 @@ impl Host {
 
     pub fn broadcast_audio(&self, codec: AudioCodec, sequence: u32, pts_micros: i64, audio: &[u8]) {
         #[cfg(feature = "rtc")]
-        for c in self.clients.lock().unwrap().values().filter(|c| c.wants_audio) {
+        for c in self.clients.lock().unwrap().values().filter(|c| c.wants_audio && c.audio_codec == codec) {
             if let Some(r) = c.rtc.as_ref().filter(|r| r.is_ready()) {
                 r.send_audio(codec as u8, sequence, pts_micros, audio);
             }
         }
         let body = packet::audio_packet(codec, sequence, pts_micros, audio).encode();
-        self.fan_out(|c| c.wants_audio && !c.on_rtc(), &[body], false);
+        self.fan_out(|c| c.wants_audio && c.audio_codec == codec && !c.on_rtc(), &[body], false);
+    }
+
+    /// Whether any signed-in client takes audio in `codec`, so the app encodes only what is
+    /// needed.
+    pub fn wants_audio_codec(&self, codec: AudioCodec) -> bool {
+        self.clients.lock().unwrap().values().any(|c| c.signed_in && c.wants_audio && c.audio_codec == codec)
     }
 
     /// Sends a control message to one client, or to all when `session` is None.
@@ -274,6 +281,7 @@ impl Host {
             #[cfg(feature = "rtc")]
             rtc: None,
             video_codec: VideoCodec::H264,
+            audio_codec: AudioCodec::PcmF32le,
             signed_in: false,
             wants_audio: true,
             waiting_for_keyframe: AtomicBool::new(false),
@@ -372,6 +380,7 @@ impl Host {
                             c.signed_in = true;
                             c.wants_audio = session.wants_audio;
                             c.video_codec = session.video_codec;
+                            c.audio_codec = session.audio_codec;
                         }
                         if let Some((codec, ps)) = self.last_parameter_sets.lock().unwrap().clone() {
                             let _ = tx.try_send(Outbound::Frame(packet::parameter_sets_packet(codec, &ps).encode()));
