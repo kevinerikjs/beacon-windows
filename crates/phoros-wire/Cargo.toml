@@ -1,0 +1,20 @@
+[package]
+name = "phoros-wire"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "The Phoros wire protocol in Rust: framing, packets, messages, the secure/1 channel and pairing. Platform independent."
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+hex = "0.4"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+hkdf = "0.12"
+hmac = "0.12"
+sha2 = "0.10"
+aes-gcm = "0.10"
+rand_core = { version = "0.6", features = ["getrandom"] }
+subtle = "2"
