@@ -1,6 +1,7 @@
 //! Wires the host engine to capture, encoding, audio, input and discovery.
 
 use crate::capture::{self, primary_monitor_rect, Latest};
+use crate::capture_watchdog::{self, Reason, Snapshot, Verdict, Watchdog};
 use crate::store::DpapiStore;
 use crate::{audio, discovery, input, logging, state, ui, video, windows_list};
 use beacon_host_core::phoros_wire::message::ControlMessage;
@@ -17,6 +18,9 @@ struct App {
     audio_format: Arc<Mutex<Option<audio::AudioFormat>>>,
     latest: Arc<Latest>,
     capture: Mutex<Option<capture::Capture>>,
+    /// One capture start at a time: the tray, a phone, a closing window and the watchdog can
+    /// all ask at once.
+    switching: Mutex<()>,
     /// The clientKind of each signed-in session, for the cursor rule (BEAM-155).
     client_kinds: Mutex<std::collections::HashMap<SessionId, Option<String>>>,
     /// Whether the picture includes the cursor now (`cursor_in_capture`).
@@ -33,21 +37,29 @@ impl App {
     /// Streams the full primary monitor (`None`) or one window. Falls back to the monitor
     /// when the window can't be captured.
     fn switch_capture(&self, window: Option<u32>) -> bool {
+        let _one = self.switching.lock().unwrap();
+        self.start_capture(window, true)
+    }
+
+    /// Starts capturing `window` or the display, replacing the capture there was. `chosen`:
+    /// someone picked this target, so a window comes to the front and the viewport lock is
+    /// dropped. A recovery restarts what was streamed without either. Callers hold `switching`.
+    fn start_capture(&self, window: Option<u32>, chosen: bool) -> bool {
         if let Some(id) = window {
             if !windows_list::is_window(id) {
                 return false;
             }
-            windows_list::raise(id); // a minimised window has nothing to capture
+            if chosen {
+                windows_list::raise(id); // a minimised window has nothing to capture
+            }
         }
         let weak = self.me.get().cloned().unwrap_or_default();
-        let on_closed: Box<dyn Fn() + Send + Sync> = Box::new(move || {
+        let on_closed: Box<dyn Fn(u64) + Send + Sync> = Box::new(move |generation| {
             let weak = weak.clone();
             // Not on the capture thread: switching drops the session that is calling us.
             let _ = std::thread::spawn(move || {
                 if let Some(app) = weak.upgrade() {
-                    log::info!("the streamed window closed, back to the full screen");
-                    app.switch_capture(None);
-                    app.broadcast_capture_mode(None);
+                    app.recover_capture(Reason::TargetGone, Some(generation));
                 }
             });
         });
@@ -56,7 +68,9 @@ impl App {
             Ok(c) => {
                 c.set_cursor(self.cursor.load(Ordering::SeqCst));
                 *self.capture.lock().unwrap() = Some(c);
-                state::set_window(window);
+                if chosen || state::get().window != window {
+                    state::set_window(window);
+                }
                 ui::refresh(); // the tray icon shows window mode
                 // Remembered for "No default (last used)" in Settings, Display, On Connect.
                 let last = window.and_then(|id| windows_list::list().into_iter().find(|w| w.id == id)).map(|w| (w.app, w.title));
@@ -67,10 +81,98 @@ impl App {
             Err(e) => {
                 log::error!("capture failed to start: {e}");
                 if window.is_some() {
-                    self.switch_capture(None);
+                    self.start_capture(None, chosen);
                 }
                 false
             }
+        }
+    }
+
+    /// Restarts a dead capture (BEAM-151), like Beacon for Mac's `restartCapturePipeline`: the
+    /// same window while it exists, else the display (the chosen one, or the primary when that
+    /// one is gone), always on a new Direct3D device, then a keyframe. `generation` is the
+    /// capture the problem was seen on (None: none was running), so a problem someone already
+    /// dealt with changes nothing. False when capture could not start.
+    fn recover_capture(&self, reason: Reason, generation: Option<u64>) -> bool {
+        let _one = self.switching.lock().unwrap();
+        let current = self.capture.lock().unwrap().as_ref().map(|c| (c.generation(), c.window()));
+        if current.map(|(g, _)| g) != generation {
+            return true;
+        }
+        let was = match current {
+            Some((_, w)) => w,
+            None => state::get().window,
+        };
+        let window = was.filter(|id| reason != Reason::TargetGone && windows_list::is_window(*id));
+        match (was, window) {
+            (Some(id), None) => log::warn!("capture recovery: {}; window {id:#x} is gone, back to the full screen", reason.describe()),
+            (Some(id), Some(_)) => log::warn!("capture recovery: {}; restarting capture of window {id:#x}", reason.describe()),
+            (None, _) => log::warn!("capture recovery: {}; restarting display capture", reason.describe()),
+        }
+        if reason == Reason::DeviceLost {
+            // A hardware encoder may have lost the same GPU.
+            self.video.restart.store(true, Ordering::SeqCst);
+        }
+        let ok = self.start_capture(window, false);
+        if ok {
+            log::info!("capture restarted, keyframe requested");
+        }
+        if state::get().window != was {
+            self.broadcast_capture_mode(None);
+        }
+        ok
+    }
+
+    /// Beacon for Mac's capture watchdog (BEAM-151): while a device is signed in, restart a
+    /// capture that died or stalled. The decisions are in `capture_watchdog`.
+    fn watch_capture(&self) {
+        let mut dog = Watchdog::new();
+        #[cfg(feature = "dev-harness")]
+        let _ = std::fs::remove_file(logging::data_dir().join("dev-capture.txt")); // left from an earlier run
+        loop {
+            std::thread::sleep(capture_watchdog::TICK);
+            let sessions = self.host().map(|h| h.signed_in_count()).unwrap_or(0);
+            if sessions == 0 {
+                dog.check(std::time::Instant::now(), &Snapshot::default(), || None);
+                continue;
+            }
+            #[cfg(feature = "dev-harness")]
+            self.simulate_capture_failure();
+            // A switch in progress has no capture for a moment: look again next tick.
+            let Ok(not_switching) = self.switching.try_lock() else { continue };
+            let (snapshot, generation) = match self.capture.lock().unwrap().as_ref() {
+                Some(c) => (c.snapshot(sessions), Some(c.generation())),
+                None => (Snapshot { sessions, ..Default::default() }, None),
+            };
+            let probe = || self.capture.lock().unwrap().as_ref().and_then(|c| c.screen_fingerprint());
+            let verdict = dog.check(std::time::Instant::now(), &snapshot, probe);
+            drop(not_switching);
+            match verdict {
+                Verdict::Healthy => {}
+                Verdict::Resumed(after) => log::info!("capture recovered: frames are back, {:.1} s after the first restart", after.as_secs_f64()),
+                Verdict::Restart(reason) => {
+                    log::warn!(
+                        "capture watchdog: {} with {sessions} session(s), last frame {:.1} s ago (restart {})",
+                        reason.describe(),
+                        snapshot.frame_age.as_secs_f64(),
+                        dog.attempts() + 1
+                    );
+                    let ok = self.recover_capture(reason, generation);
+                    dog.restarted(std::time::Instant::now(), ok);
+                }
+            }
+        }
+    }
+
+    /// Test builds: `%APPDATA%\Beacon\dev-capture.txt` with `stall`, `close` or `lost` breaks
+    /// the live capture that way, for the recovery tests (read once, then deleted).
+    #[cfg(feature = "dev-harness")]
+    fn simulate_capture_failure(&self) {
+        let path = logging::data_dir().join("dev-capture.txt");
+        let Ok(what) = std::fs::read_to_string(&path) else { return };
+        let _ = std::fs::remove_file(&path);
+        if let Some(c) = self.capture.lock().unwrap().as_ref() {
+            c.simulate(what.trim());
         }
     }
 
@@ -344,6 +446,7 @@ pub fn run() {
         audio_format: Arc::new(Mutex::new(None)),
         latest: latest.clone(),
         capture: Mutex::new(None),
+        switching: Mutex::new(()),
         client_kinds: Mutex::new(std::collections::HashMap::new()),
         cursor: std::sync::atomic::AtomicBool::new(true),
         me: std::sync::OnceLock::new(),
@@ -382,6 +485,10 @@ pub fn run() {
     {
         let (host, latest, control) = (host.clone(), latest.clone(), app.video.clone());
         std::thread::Builder::new().name("beacon-video".into()).spawn(move || video::run(host, latest, control)).ok();
+    }
+    {
+        let app_w = app.clone();
+        std::thread::Builder::new().name("beacon-capture-watchdog".into()).spawn(move || app_w.watch_capture()).ok();
     }
     // Keep capture and Bonjour alive for the life of the process.
     let _keep = _mdns;

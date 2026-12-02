@@ -108,6 +108,27 @@ pub fn bounds(id: u32) -> Option<(i32, i32, i32, i32)> {
     (r.right > r.left && r.bottom > r.top).then(|| (r.left, r.top, r.right - r.left, r.bottom - r.top))
 }
 
+/// The window's bounds when what GDI sees there is the window itself: visible, not minimised
+/// or cloaked, and on top at five points across it. Otherwise None, because a GDI copy of
+/// that area would show other windows changing (the capture watchdog's stall check).
+pub fn unobstructed_bounds(id: u32) -> Option<(i32, i32, i32, i32)> {
+    let hwnd = hwnd_from_id(id);
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() || is_cloaked(hwnd) {
+            return None;
+        }
+    }
+    let (x, y, w, h) = bounds(id)?;
+    let at = |fx: i32, fy: i32| windows::Win32::Foundation::POINT { x: x + w * fx / 10, y: y + h * fy / 10 };
+    for p in [at(5, 5), at(2, 2), at(8, 2), at(2, 8), at(8, 8)] {
+        let top = unsafe { GetAncestor(WindowFromPoint(p), GA_ROOT) };
+        if top != hwnd {
+            return None;
+        }
+    }
+    Some((x, y, w, h))
+}
+
 unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let out = &mut *(lparam.0 as *mut Vec<WindowInfo>);
     if !IsWindowVisible(hwnd).as_bool() {

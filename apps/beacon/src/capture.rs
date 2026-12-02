@@ -4,8 +4,14 @@
 //! Frames arrive on a capture thread whenever the screen changes; each is copied out of the
 //! GPU into a BGRA buffer and kept as the latest frame. The encoder thread takes it from there.
 //! Needs the signed-in desktop session (not session 0).
+//!
+//! Each capture keeps a `Health` record (frame times, errors, the item closing) and its
+//! Direct3D device, which `capture_watchdog` reads to restart a dead capture (BEAM-151).
 
+use crate::capture_watchdog::{self, Snapshot};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use windows::core::{factory, Interface};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
@@ -20,7 +26,11 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY};
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW,
+    MonitorFromPoint, ReleaseDC, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DIB_RGB_COLORS, HALFTONE, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY, SRCCOPY,
+};
 use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
@@ -51,12 +61,125 @@ impl AgileDevice {
     }
 }
 
+/// Frame sequence numbers run on across captures, so a restarted capture's first frame is
+/// never mistaken for one the encoder already sent.
+static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+/// Each capture's number, so a late event from a replaced capture changes nothing.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// What the capture thread reports for the watchdog.
+pub struct Health {
+    started: Instant,
+    last_frame: Mutex<Option<Instant>>,
+    last_seq: AtomicU64,
+    /// The first error that ended capture (device lost, or `ERRORS_IN_ROW` frame errors).
+    failed: Mutex<Option<String>>,
+    errors_in_row: AtomicU32,
+    /// The capture item closed (its window or display went away).
+    closed: AtomicBool,
+    /// Test builds: frames arrive but are dropped, as if capture had stalled.
+    stall: AtomicBool,
+    /// Test builds: report the device as lost.
+    lose_device: AtomicBool,
+}
+
+impl Health {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            last_frame: Mutex::new(None),
+            last_seq: AtomicU64::new(0),
+            failed: Mutex::new(None),
+            errors_in_row: AtomicU32::new(0),
+            closed: AtomicBool::new(false),
+            stall: AtomicBool::new(false),
+            lose_device: AtomicBool::new(false),
+        }
+    }
+
+    fn frame_error(&self, e: &windows::core::Error) {
+        let lost = capture_watchdog::is_device_lost(e.code().0);
+        let n = self.errors_in_row.fetch_add(1, Ordering::Relaxed) + 1;
+        if lost || n >= capture_watchdog::ERRORS_IN_ROW {
+            let mut f = self.failed.lock().unwrap();
+            if f.is_none() {
+                log::error!("capture: frame error {e} ({}){}", e.code(), if lost { ", the device is lost" } else { "" });
+                *f = Some(e.to_string());
+            }
+        } else if n == 1 {
+            log::warn!("capture: frame error {e} ({})", e.code());
+        }
+    }
+}
+
 pub struct Capture {
     _pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
+    device: ID3D11Device,
+    health: Arc<Health>,
+    generation: u64,
+    window: Option<u32>,
+    /// The captured display's device name in display mode.
+    monitor: Option<String>,
 }
 
 impl Capture {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The window being captured, None for a display.
+    pub fn window(&self) -> Option<u32> {
+        self.window
+    }
+
+    /// How this capture is doing, for the watchdog.
+    pub fn snapshot(&self, sessions: usize) -> Snapshot {
+        let h = &self.health;
+        let device_lost = h.lose_device.load(Ordering::Relaxed) || unsafe { self.device.GetDeviceRemovedReason() }.is_err();
+        let target_gone = match (self.window, &self.monitor) {
+            (Some(id), _) => !crate::windows_list::is_window(id),
+            (None, Some(name)) => !monitors().iter().any(|m| &m.name == name),
+            (None, None) => false,
+        };
+        let since = h.last_frame.lock().unwrap().unwrap_or(h.started);
+        Snapshot {
+            sessions,
+            running: true,
+            frame_seq: h.last_seq.load(Ordering::Relaxed),
+            frame_age: since.elapsed(),
+            device_lost,
+            failed: h.failed.lock().unwrap().is_some() || h.closed.load(Ordering::Relaxed),
+            target_gone,
+        }
+    }
+
+    /// A fingerprint of a small GDI copy of what this capture shows on screen, for the
+    /// watchdog's stall check (see `screen_fingerprint`).
+    pub fn screen_fingerprint(&self) -> Option<u64> {
+        let rect = match self.window {
+            Some(id) => crate::windows_list::unobstructed_bounds(id)?,
+            None => monitors().into_iter().find(|m| Some(&m.name) == self.monitor.as_ref())?.rect,
+        };
+        screen_fingerprint(rect)
+    }
+
+    /// Test builds: what `dev-capture.txt` asks for. `stall` drops every frame, `close` ends
+    /// the capture session (Windows.Graphics.Capture stops delivering), `lost` reports the
+    /// Direct3D device as lost.
+    #[cfg_attr(not(feature = "dev-harness"), allow(dead_code))]
+    pub fn simulate(&self, what: &str) {
+        match what {
+            "stall" => self.health.stall.store(true, Ordering::SeqCst),
+            "close" => {
+                let _ = self.session.Close();
+            }
+            "lost" => self.health.lose_device.store(true, Ordering::SeqCst),
+            _ => {}
+        }
+        log::warn!("TEST BUILD: simulating a capture failure: {what}");
+    }
+
     /// Includes the cursor in the captured picture or leaves it out. Takes effect on the live
     /// session from the next frame.
     pub fn set_cursor(&self, on: bool) {
@@ -141,27 +264,83 @@ fn create_device() -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)>
     })
 }
 
-/// Starts capturing the primary monitor (`window` None) or one window. `on_closed` runs when
-/// the captured window goes away, so the app can return to the full screen.
-pub fn start(latest: Arc<Latest>, window: Option<u32>, on_closed: Box<dyn Fn() + Send + Sync>) -> windows::core::Result<Capture> {
+/// Probe size: small enough to read once a second, big enough that a caret or a clock digit
+/// changes it (HALFTONE averages each block rather than sampling one pixel).
+const PROBE_W: i32 = 160;
+const PROBE_H: i32 = 90;
+
+/// A screen rectangle (left, top, width, height) copied through GDI, shrunk to 160x90 and
+/// fingerprinted. GDI reads what is on screen without Windows.Graphics.Capture, so a changed
+/// fingerprint with no new captured frame means capture stalled. The cursor is not in GDI's
+/// copy, so a moving pointer alone never counts. None when the screen can't be read (the
+/// lock screen or another secure desktop).
+pub fn screen_fingerprint((x, y, w, h): (i32, i32, i32, i32)) -> Option<u64> {
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    unsafe {
+        let screen = GetDC(None);
+        if screen.is_invalid() {
+            return None;
+        }
+        let mem = CreateCompatibleDC(Some(screen));
+        let bmp = CreateCompatibleBitmap(screen, PROBE_W, PROBE_H);
+        let old = SelectObject(mem, bmp.into());
+        SetStretchBltMode(mem, HALFTONE);
+        let _ = SetBrushOrgEx(mem, 0, 0, None);
+        let copied = StretchBlt(mem, 0, 0, PROBE_W, PROBE_H, Some(screen), x, y, w, h, SRCCOPY).as_bool();
+        SelectObject(mem, old); // GetDIBits wants the bitmap out of the DC
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: PROBE_W,
+                biHeight: -PROBE_H,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut pixels = vec![0u8; (PROBE_W * PROBE_H * 4) as usize];
+        let lines = GetDIBits(mem, bmp, 0, PROBE_H as u32, Some(pixels.as_mut_ptr() as *mut _), &mut info, DIB_RGB_COLORS);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem);
+        ReleaseDC(None, screen);
+        (copied && lines == PROBE_H).then(|| capture_watchdog::fingerprint(&pixels))
+    }
+}
+
+/// Starts capturing the chosen monitor (`window` None) or one window. `on_closed` runs with
+/// the capture's generation when the captured window or display goes away, so the app can
+/// return to the full screen or recover.
+pub fn start(latest: Arc<Latest>, window: Option<u32>, on_closed: Box<dyn Fn(u64) + Send + Sync>) -> windows::core::Result<Capture> {
+    // A new Direct3D device every time: after a GPU reset the old one is gone for good.
     let (device, context) = create_device()?;
     let dxgi: IDXGIDevice = device.cast()?;
     let d3d: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
     let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+    let mut monitor_name = None;
     let item: GraphicsCaptureItem = match window {
         Some(id) => unsafe { interop.CreateForWindow(crate::windows_list::hwnd_from_id(id))? },
         None => {
-            let monitor = selected_monitor().map(|m| m.handle).unwrap_or_else(|| unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) });
+            let chosen = selected_monitor();
+            monitor_name = chosen.as_ref().map(|m| m.name.clone());
+            let monitor = chosen.map(|m| m.handle).unwrap_or_else(|| unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) });
             unsafe { interop.CreateForMonitor(monitor)? }
         }
     };
     let size = item.Size()?;
     match window {
         Some(id) => log::info!("capturing window {id:#x} \"{}\", {}x{}", crate::windows_list::title_of(crate::windows_list::hwnd_from_id(id)), size.Width, size.Height),
-        None => log::info!("capturing the primary monitor, {}x{}", size.Width, size.Height),
+        None => log::info!("capturing display {}, {}x{}", monitor_name.as_deref().unwrap_or("(primary)"), size.Width, size.Height),
     }
+    let generation = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
+    let health = Arc::new(Health::new());
+    let health_closed = health.clone();
     item.Closed(&TypedEventHandler::new(move |_, _| {
-        on_closed();
+        health_closed.closed.store(true, Ordering::SeqCst);
+        on_closed(generation);
         Ok(())
     }))?;
 
@@ -174,10 +353,14 @@ pub fn start(latest: Arc<Latest>, window: Option<u32>, on_closed: Box<dyn Fn() +
     let _ = session.SetIsBorderRequired(false);
 
     let staging: Mutex<Option<(ID3D11Texture2D, u32, u32)>> = Mutex::new(None);
-    let sequence = std::sync::atomic::AtomicU64::new(0);
-    pool.FrameArrived(&TypedEventHandler::new(move |pool: windows::core::Ref<Direct3D11CaptureFramePool>, _| {
-        let Some(pool) = pool.as_ref() else { return Ok(()) };
+    let health_frames = health.clone();
+    let device_frames = device.clone();
+    let on_frame = move |pool: &Direct3D11CaptureFramePool| -> windows::core::Result<()> {
+        let device = &device_frames;
         let frame = pool.TryGetNextFrame()?;
+        if health_frames.stall.load(Ordering::Relaxed) {
+            return Ok(()); // test builds: a stalled capture
+        }
         // A window that changed size: the pool follows from the next frame on.
         let content = frame.ContentSize()?;
         {
@@ -217,10 +400,21 @@ pub fn start(latest: Arc<Latest>, window: Option<u32>, on_closed: Box<dyn Fn() +
             bgra[y * w * 4..(y + 1) * w * 4].copy_from_slice(src);
         }
         unsafe { context.Unmap(stage, 0) };
-        let seq = sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
         *latest.frame.lock().unwrap() = Some(Frame { width: w, height: h, bgra: Arc::new(bgra), sequence: seq });
+        health_frames.last_seq.store(seq, Ordering::Relaxed);
+        *health_frames.last_frame.lock().unwrap() = Some(Instant::now());
+        health_frames.errors_in_row.store(0, Ordering::Relaxed);
+        Ok(())
+    };
+    let health_events = health.clone();
+    pool.FrameArrived(&TypedEventHandler::new(move |pool: windows::core::Ref<Direct3D11CaptureFramePool>, _| {
+        let Some(pool) = pool.as_ref() else { return Ok(()) };
+        if let Err(e) = on_frame(pool) {
+            health_events.frame_error(&e);
+        }
         Ok(())
     }))?;
     session.StartCapture()?;
-    Ok(Capture { _pool: pool, session })
+    Ok(Capture { _pool: pool, session, device, health, generation, window, monitor: monitor_name })
 }

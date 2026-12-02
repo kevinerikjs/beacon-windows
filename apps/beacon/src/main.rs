@@ -13,6 +13,9 @@ mod app;
 mod audio;
 #[cfg(windows)]
 mod capture;
+// Capture recovery's decisions: pure logic, tested on any OS.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod capture_watchdog;
 #[cfg(windows)]
 mod controls;
 #[cfg(windows)]

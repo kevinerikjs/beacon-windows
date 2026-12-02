@@ -332,7 +332,9 @@ pub fn run(host: Arc<Host>, latest: Arc<Latest>, control: Arc<VideoControl>) {
         // screen, where the 1 s resends below are deltas with nothing to build on.
         let want_key = control.keyframe.swap(false, Ordering::SeqCst) || last_key.elapsed() >= Duration::from_secs(2);
         // A static screen sends nothing new; resend now and then so a client's picture
-        // survives a lost frame, and always when a keyframe is needed.
+        // survives a lost frame, and always when a keyframe is needed. A resend is not a
+        // captured frame: the capture watchdog (`capture_watchdog.rs`) reads capture's own
+        // counter, so these resends never hide a dead capture from it.
         if frame.sequence == last_seq && !want_key && last_sent.elapsed() < Duration::from_secs(1) {
             continue;
         }

@@ -28,11 +28,35 @@ released and not pushed; packaged for the Microsoft Store by `packaging/build-ms
 | Windows | Settings (General, Controls, Display, Devices), pairing code, first-run welcome, window picker with live previews, Send Feedback | HTML pages in WebView2, see below |
 | Hotkey | Ctrl+Alt+Shift+B (change it in Settings): in window mode back to the whole screen, otherwise the window picker, as on the Mac | `RegisterHotKey` |
 | Cursor (BEAM-155) | in the picture for Beam, left out while every signed-in session is a Beacon viewer (which draws its own cursor), recomputed at each sign-in and session end | `GraphicsCaptureSession.IsCursorCaptureEnabled`, `cursor_in_capture` in host-core |
+| Capture recovery (BEAM-151) | while a device is signed in, a capture that died or stalled is restarted on a new Direct3D device, back to the full screen when the window is gone, then a keyframe (Beacon for Mac's capture watchdog). See below | `capture_watchdog.rs` |
 | Platform | tells Beam it is `"windows"` (Phoros 1.8.0 `hostPlatform`) so Beam shows a PC icon and Windows key names | |
 | Desktop input (BEAM-155) | a Beacon viewer's physical keys (`keyEvent`, HID usages), `hover` and the middle button; keys a session holds are released when it ends | SendInput by scan code (`hid.rs`), `supportsDesktopInput` |
 
 Not verified yet (the ARM VM can't do them): ViGEmBus (both pad types), hardware Media
 Foundation encoders and HEVC. These wait for a real GPU PC (BEAM-82/83).
+
+## Capture recovery (BEAM-151)
+
+Beacon for Mac restarts its capture pipeline after 15 s without a frame. Windows.Graphics.Capture
+sends nothing at all while the screen is still, and the encoder resends the last frame on a still
+screen anyway (a keyframe at least every 2 s), so a dead capture shows as a frozen picture, not a
+silent stream. The watchdog (`capture_watchdog.rs`, pure logic with tests; `App::watch_capture`
+ticks it every second) reads the capture's own frame counter and restarts on evidence:
+
+- no capture running (it failed to start, or a restart failed),
+- the Direct3D device removed (`GetDeviceRemovedReason`, or DXGI device-removed errors in the
+  frame handler), or 10 frame errors in a row,
+- the capture item closed, the window gone, or the captured display no longer listed,
+- a stall: no frame for 3 s, then a 160x90 GDI copy of the same screen area changed and still no
+  frame within 2 s. A still screen never changes the GDI copy, so it never restarts. A window that
+  is minimised, cloaked or covered gives no verdict.
+
+A restart builds a new D3D device, capture item and session (the same window while it exists,
+else the chosen display or the primary one), keeps the viewport lock, requests a keyframe, and
+tells clients when the mode fell back to the full screen. Restarts back off (2, 4, 8, 16, 30 s)
+until a frame arrives. Display mode changes need no restart: the frame pool follows the new size
+and the encoder restarts at it. Logged as `capture watchdog:`, `capture recovery:` and
+`capture recovered:`.
 
 ## Beacon as the viewer (BEAM-155)
 
@@ -159,11 +183,15 @@ cargo build --release -p beacon              # on Windows: target\release\beacon
 cargo build -p beacon --features dev-harness,openh264   # test build only
 ```
 
-The UDP transport builds `../phoros/Core/phoros-core` (Phoros checkout next to this repo).
+The UDP transport builds `../phoros/Core/phoros-core` (Phoros checkout next to this repo). HEAD
+needs phoros-core from Phoros 2 (`wt-phoros-18`, branch feat/BEAM-150-core-rust-crypto): the VM
+has it in `C:\src\phoros`; on a Mac, build a copy with a `phoros` link to that worktree next to it.
 
 Features, test builds only, never in a release:
 - `dev-harness`: pre-pairs the Phoros latency harness client (a published test secret) and
-  writes the pairing code to `%APPDATA%\Beacon\pairing-code.txt`.
+  writes the pairing code to `%APPDATA%\Beacon\pairing-code.txt`. `%APPDATA%\Beacon\dev-capture.txt`
+  with `stall` (frames dropped), `close` (the capture session closed) or `lost` (device reported
+  lost) breaks the live capture once, for the capture recovery tests.
 - `openh264`: software H.264 when Media Foundation has none.
 
 Switches (environment variables): `BEACON_NO_UDP` (TCP only), `BEACON_NO_AUDIO`,
@@ -179,5 +207,7 @@ doesn't work from an SSH session). `fake-phone` pairs and streams like Beam does
 code with a shell command (a dev-harness build writes it to `pairing-code.txt`):
 `FAKE_SECONDS=10 fake-phone <host>:7979 "<command that prints the code>" [preset]`.
 `FAKE_WINDOWS=1` also lists windows and picks `FAKE_WINDOW_APP` (default Notepad).
+`FAKE_TIMELINE=1` prints frames, keyframes and kilobytes per second and capture mode changes: a
+live screen shows ~30 frames a second, a frozen one only the host's resends (1 a second).
 `FAKE_KEY_EVENTS=1` plays a viewer's desktop input: Win+R, `notepad`, a typed line with Shift chords, hover
 moves, and a Shift left held for the host to release at session end.
