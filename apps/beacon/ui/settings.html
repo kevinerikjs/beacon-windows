@@ -175,6 +175,7 @@ function general() {
       <div class="title3">Beacon</div>
       <div class="caption tertiary">${esc(S.version)}</div>
     </div>
+    ${purchaseGroup()}
     ${group("Behavior", `<div class="row">${checkbox("login", "Launch Beacon at login", S.launchAtLogin)}</div>`)}
     ${group("Global Hotkey", `<div class="row">${checkbox("hotkeyOn", "Toggle window mode from anywhere", S.hotkeyEnabled)}</div>${div}
       ${row("Shortcut", `<button class="btn mono${recordingHotkey ? " recording" : ""}" id="hotkey" style="min-width:110px">${recordingHotkey ? "Press shortcut…" : esc(S.hotkeyText)}</button>`)}`)}
@@ -196,7 +197,100 @@ function general() {
   </div>`;
 }
 
+function purchaseGroup() {
+  const P = S.purchase || { unlocked: false, status: "Free tier, 30 minutes a day", note: "", links: [] };
+  const status = P.unlocked
+    ? `<span class="status-ok" style="font-size:13px">${icon("circle-check")}<span style="color:var(--text)">${esc(P.status)}</span></span>`
+    : `<span>${esc(P.status)}</span>`;
+  const links = P.links.length ? `<div class="divider full"></div>
+    <div class="row caption" style="padding-bottom:0">Sharing this purchase</div>
+    ${P.links.map((l, i) => `${i ? div : ""}<div class="row" data-link="${i}">
+      <span class="device-icon">${icon(l.thisPC ? "monitor" : l.targets[0].type === "host" ? "monitor" : "smartphone")}</span>
+      <span class="label">${esc(l.name)}</span>
+      <button class="plain borderless danger" data-remove-link>Remove</button></div>`).join("")}` : "";
+  return `<div>${group("Beam Unlimited", `
+    <div class="row" id="purchaseStatus"><span class="label">${status}</span></div>
+    ${P.note ? `<div class="note">${esc(P.note)}</div>` : ""}${div}
+    <button class="plain row" id="licence" style="width:100%">Enter Licence Key…</button>
+    ${links}<div class="divider full"></div>
+    <div class="row links"><a id="buy">Buy on beamscreen.app</a></div>`)}
+    <div class="caption" style="margin:4px 0 0 2px">Devices you pair with this computer unlock automatically.</div></div>`;
+}
+
+let licenceSheet = null;
+function openLicence() {
+  const sheet = showSheet(`
+    <div class="title3">Enter Licence Key</div>
+    <div class="callout secondary" style="margin:4px 0 14px">The key is on the page you saw after buying on beamscreen.app.</div>
+    <input class="field mono" id="licKey" placeholder="BEAM-XXXX-XXXX-XXXX-XXXX" spellcheck="false" autocomplete="off" style="width:100%">
+    <div class="caption" id="licErr" style="color:var(--red);margin-top:8px;display:none"></div>
+    <div class="actions"><button class="btn" id="licCancel">Cancel</button><button class="btn primary" id="licGo" disabled>Activate</button></div>`,
+    { width: 400, onClose: () => { licenceSheet = null; } });
+  const r = sheet.root;
+  const field = $("#licKey", r), go = $("#licGo", r);
+  field.oninput = () => go.disabled = field.value.replace(/[^0-9a-z]/gi, "").length < 8;
+  field.onkeydown = (e) => { if (e.key === "Enter" && !go.disabled) go.click(); };
+  $("#licCancel", r).onclick = sheet.close;
+  go.onclick = () => {
+    go.disabled = true;
+    go.textContent = "Activating…";
+    $("#licErr", r).style.display = "none";
+    beacon.send("activateLicence", { key: field.value.trim() });
+  };
+  licenceSheet = sheet;
+}
+
+function licenceResult(ok, error) {
+  if (!licenceSheet) return;
+  const r = licenceSheet.root;
+  if (ok) {
+    licenceSheet.close();
+    licenceSheet = null;
+    render();
+    return;
+  }
+  const err = $("#licErr", r);
+  err.textContent = error || "Something went wrong. Try again.";
+  err.style.display = "block";
+  const go = $("#licGo", r);
+  go.disabled = false;
+  go.textContent = "Activate";
+}
+
+function confirmRemoveLink(l) {
+  const text = l.thisPC
+    ? "This PC stops using the purchase. You can enter the licence key again later."
+    : `${esc(l.name)} stops sharing this purchase. It gets it back the next time it connects to this PC.`;
+  const s = showSheet(`<div class="headline">Remove ${esc(l.name)}?</div>
+    <div class="callout secondary" style="margin-top:6px">${text}</div>
+    <div class="caption" id="rmErr" style="color:var(--red);margin-top:8px;display:none"></div>
+    <div class="actions"><button class="btn" id="no">Cancel</button><button class="btn primary" id="yes" style="background:var(--red)">Remove</button></div>`,
+    { alert: true, onClose: () => { removeSheet = null; } });
+  $("#no", s.root).onclick = s.close;
+  $("#yes", s.root).onclick = () => {
+    $("#yes", s.root).disabled = true;
+    beacon.send("removeLink", { targets: l.targets });
+  };
+  removeSheet = s;
+}
+let removeSheet = null;
+
+function linkRemoved(ok, error) {
+  if (!removeSheet) return;
+  if (ok) { removeSheet.close(); removeSheet = null; render(); return; }
+  const err = $("#rmErr", removeSheet.root);
+  err.textContent = error || "Something went wrong. Try again.";
+  err.style.display = "block";
+  $("#yes", removeSheet.root).disabled = false;
+}
+
 function bindGeneral() {
+  $("#licence").onclick = openLicence;
+  $("#buy").onclick = () => beacon.send("openUrl", { url: "https://beamscreen.app/buy" });
+  $$("[data-link]").forEach((row) => {
+    const l = S.purchase.links[Number(row.dataset.link)];
+    $("[data-remove-link]", row).onclick = () => confirmRemoveLink(l);
+  });
   $("#login").onchange = (e) => beacon.send("set", { key: "launchAtLogin", value: e.target.checked });
   $("#hotkeyOn").onchange = (e) => beacon.send("set", { key: "hotkeyEnabled", value: e.target.checked });
   $("#hotkey").onclick = () => {
@@ -751,6 +845,12 @@ beacon.on((msg) => {
       break;
     case "feedbackResult":
       feedbackResult(msg.ok);
+      break;
+    case "licenceResult":
+      licenceResult(msg.ok, msg.error);
+      break;
+    case "linkRemoved":
+      linkRemoved(msg.ok, msg.error);
       break;
   }
 });

@@ -1,5 +1,5 @@
-//! HTTPS through WinHTTP (built into Windows): Send Feedback and Check for Updates. Both
-//! talk to beamscreen.app only.
+//! HTTPS through WinHTTP (built into Windows): Send Feedback and Check for Updates (both to
+//! beamscreen.app), and the purchase endpoints of the Beam Anywhere server (purchases.rs).
 
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Networking::WinHttp::*;
@@ -11,6 +11,25 @@ pub struct Response {
 
 /// A request to https://beamscreen.app`path`. Blocking: call it off the UI thread.
 pub fn request(method: &str, path: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> Result<Response, String> {
+    request_url(method, &format!("https://beamscreen.app{path}"), headers, body)
+}
+
+/// A request to an `https://host[:port]/path` (or `http://` for a local test server) URL.
+/// Blocking: call it off the UI thread.
+pub fn request_url(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> Result<Response, String> {
+    let (secure, rest) = match url.split_once("://") {
+        Some(("https", r)) => (true, r),
+        Some(("http", r)) => (false, r),
+        _ => return Err(format!("not an http(s) URL: {url}")),
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().map_err(|_| format!("bad port in {url}"))?),
+        None => (authority, if secure { INTERNET_DEFAULT_HTTPS_PORT } else { INTERNET_DEFAULT_HTTP_PORT }),
+    };
     unsafe {
         let agent = HSTRING::from(format!("Beacon-Windows/{}", env!("CARGO_PKG_VERSION")));
         let session = WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0);
@@ -19,12 +38,12 @@ pub fn request(method: &str, path: &str, headers: &[(&str, &str)], body: Option<
         }
         let _ = WinHttpSetTimeouts(session, 5000, 5000, 10000, 15000);
         let _guard_session = Handle(session);
-        let connect = WinHttpConnect(session, &HSTRING::from("beamscreen.app"), INTERNET_DEFAULT_HTTPS_PORT, 0);
+        let connect = WinHttpConnect(session, &HSTRING::from(host), port, 0);
         if connect.is_null() {
-            return Err("could not reach beamscreen.app".into());
+            return Err(format!("could not reach {host}"));
         }
         let _guard_connect = Handle(connect);
-        let req = WinHttpOpenRequest(connect, &HSTRING::from(method), &HSTRING::from(path), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE);
+        let req = WinHttpOpenRequest(connect, &HSTRING::from(method), &HSTRING::from(path), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), if secure { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) });
         if req.is_null() {
             return Err("WinHttpOpenRequest failed".into());
         }

@@ -136,6 +136,8 @@ impl HostDelegate for App {
         if self.host().map(|h| h.signed_in_count()).unwrap_or(0) <= 1 {
             self.apply_default_target();
         }
+        // Share this PC's purchases with the device that just signed in (quietly, BEAM-155).
+        crate::purchases::device_signed_in(&info.device_id);
         ui::session_started(ui::Session {
             id: session,
             device_id: info.device_id.clone(),
@@ -344,6 +346,8 @@ pub fn run() {
     // Relayed sessions report what TURN carried on the relay registration (BEAM-154).
     host.set_usage_reporter(Arc::new(|session: &str, bytes: u64| crate::anywhere::report_usage(session, bytes)));
     crate::anywhere::start(host.clone());
+    // What this PC holds: Beam Unlimited from the web or a paired device (BEAM-155).
+    crate::purchases::start();
 
     let running = Arc::new(AtomicBool::new(true));
     if std::env::var_os("BEACON_NO_AUDIO").is_none() {

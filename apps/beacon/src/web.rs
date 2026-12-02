@@ -199,6 +199,18 @@ pub fn post(page: Page, json: &serde_json::Value) {
     });
 }
 
+/// Test builds only: runs JavaScript in an open page (the lab drives Settings with it).
+#[cfg(feature = "dev-harness")]
+pub fn eval(page: Page, js: &str) {
+    WINDOWS.with(|w| {
+        if let Some(Some(wv)) = w.borrow().get(&page).map(|win| win.webview.clone()) {
+            unsafe {
+                let _ = wv.ExecuteScript(&HSTRING::from(js), None);
+            }
+        }
+    });
+}
+
 fn dark_mode() -> bool {
     crate::ui::dark_mode()
 }

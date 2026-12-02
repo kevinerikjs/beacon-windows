@@ -56,6 +56,16 @@ fn store() -> Arc<ViewerStore> {
     STORE.get_or_init(|| Arc::new(ViewerStore::open())).clone()
 }
 
+/// This PC's device id as a viewer (purchases.rs asks for its entitlements with it).
+pub fn device_id() -> String {
+    store().device_id()
+}
+
+/// The name of a paired computer by its Beam Anywhere id, for Settings' purchase list.
+pub fn computer_name_for(anywhere_host: &str) -> Option<String> {
+    store().name_for_anywhere_host(anywhere_host)
+}
+
 // ---- Bonjour ----
 
 /// `My\ PC._beam._tcp.local.` to `My PC`.
@@ -247,11 +257,6 @@ fn connect_from_ui(target: Target) {
     if with_ui(|u| std::mem::replace(&mut u.busy, true)) {
         return;
     }
-    if !usage::allowance().can_stream() {
-        with_ui(|u| u.busy = false);
-        post(json!({ "type": "outOfTime", "text": usage::OUT_OF_TIME }));
-        return;
-    }
     // This PC itself: its own input would come straight back (the test hook may, people don't).
     if let Ok(addr) = net::resolve(&target.address) {
         let local = addr.ip().is_loopback() || crate::discovery::local_ipv4().iter().any(|ip| std::net::IpAddr::V4(*ip) == addr.ip());
@@ -266,10 +271,19 @@ fn connect_from_ui(target: Target) {
     std::thread::Builder::new()
         .name("beacon-viewer".into())
         .spawn(move || {
+            // A purchase made or linked since the last check counts for this session.
+            crate::purchases::refresh_before_session();
+            if !usage::allowance().can_stream() {
+                with_ui(|u| u.busy = false);
+                post(json!({ "type": "status", "busy": false, "text": "" }));
+                post(json!({ "type": "outOfTime", "text": usage::OUT_OF_TIME }));
+                return;
+            }
             let session = window::Session::new();
             let result = net::connect(&target, &store(), &UiPrompt, "auto", session.sink());
             match result {
                 Ok((conn, info)) => {
+                    crate::purchases::signed_in_to_host(info.anywhere_host.as_deref());
                     post(json!({ "type": "connected", "name": info.name }));
                     crate::ui::close_page(Page::Viewer);
                     let (outcome, report) = window::run(session, conn, info.clone(), "auto", None);
@@ -365,6 +379,7 @@ pub fn run_test(args: &[String]) {
     log::info!("viewer test: {address} for {seconds} s at {preset}");
     let started = std::time::Instant::now();
     let session = window::Session::new();
+    crate::purchases::refresh_before_session();
     let mut out = json!({ "address": address, "allowance": usage::allowance().text() });
     if !usage::allowance().can_stream() {
         out["outcome"] = json!("out_of_time");
@@ -376,6 +391,7 @@ pub fn run_test(args: &[String]) {
                 out["error"] = json!(if e.is_empty() { "pairing cancelled (no code)".to_string() } else { e });
             }
             Ok((conn, info)) => {
+                crate::purchases::signed_in_to_host(info.anywhere_host.as_deref());
                 let stats = conn.stats.clone();
                 out["connectMs"] = json!(started.elapsed().as_millis() as u64);
                 out["host"] = json!({

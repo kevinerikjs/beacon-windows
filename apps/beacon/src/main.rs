@@ -35,6 +35,8 @@ mod mf;
 #[cfg(windows)]
 mod power;
 #[cfg(windows)]
+mod purchases;
+#[cfg(windows)]
 mod settings;
 #[cfg(windows)]
 mod state;

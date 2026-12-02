@@ -45,7 +45,7 @@ per `../BEACON-VIEWER.md`. Tray: "Connect to Another Computer…" (or `beacon.ex
 | Video | Media Foundation H.264 (HEVC when Windows' HEVC extension is installed), DXVA through a D3D11 device manager when the decoder takes it, else software; NV12 drawn by Direct3D 11 (flip swap chain, BT.709 shader), letterboxed, resizable, F11 borderless full screen |
 | Sound | WASAPI shared mode, PCM or AAC-LC (Media Foundation's AAC decoder), 40 to 200 ms jitter buffer, mute |
 | Input | while the window has focus: mouse hover/move/buttons with click counts/wheel in points, keys as `keyEvent` (a low-level keyboard hook takes Win, Alt+Tab, Ctrl+Esc). Ctrl+Alt+Shift releases input and opens the menu (quality, mute, full screen, disconnect); the title bar's menu has the same items. A host without `supportsDesktopInput` gets Beam's pointer, keystroke and specialKey messages |
-| Free tier | 30 minutes a day plus a 3-day first-stream trial, counted in `viewer-usage.dat` (DPAPI); `viewer_entitlement::is_unlocked()` lifts it (false until phase 3) |
+| Free tier | 30 minutes a day plus a 3-day first-stream trial, counted in `viewer-usage.dat` (DPAPI); `viewer_entitlement::is_unlocked()` lifts it with Beam Unlimited or a running Beam Anywhere (see Purchases below); "Unlock" opens beamscreen.app/buy |
 
 Test hook (any build): `beacon.exe --view <host[:port]> [--code-file <path>] [--seconds N]
 [--result <json>] [--preset P] [--no-rtc]` runs a viewer of its own beside the running Beacon,
@@ -54,6 +54,21 @@ real window and writes frames (TCP and rtc2), keyframes, decoded, presents, audi
 frames played, rtc2 offered/connected/fell back, to the JSON. Log: `%APPDATA%\Beacon\viewer.log`.
 Test builds (`dev-harness`) also read `BEACON_VIEWER_FREE_SECS` (the daily limit) and
 `BEACON_VIEWER_NO_TRIAL`. `BEACON_VIEWER_SOFTWARE_DECODE` skips the GPU decoder.
+
+### Purchases (BEAM-155 phase 3)
+
+`purchases.rs` asks the Beam Anywhere server (`POST /v1/entitlements` with this PC's hostID and
+hostKey plus the viewer's device id) at launch, when Settings opens, before a viewer session (up
+to 3 s, then the cache) and every 4 hours. The answer is cached in `entitlements.bin` (DPAPI); a
+cached Beam Unlimited holds for 30 days without a connection. Settings, General, "Beam Unlimited"
+shows the status, takes a licence key (`POST /v1/licence/activate`), lists the devices sharing the
+purchase with Remove (`POST /v1/link/remove`) and links to beamscreen.app/buy. After a sign-in,
+purchases are linked in the background, at most once an hour per client: a phone or viewer that
+signs in to this PC (`POST /v1/link` with its deviceID; 409 means nothing to share), and another
+Beacon this PC's viewer signs in to (`target: host` with its `anywhereHost`). `BEAM_ANYWHERE_URL`
+overrides the server. Test builds (`dev-harness`) run JavaScript in a page from
+`%APPDATA%\Beacon\dev-eval.json` (`{"page": "settings", "open": true, "js": "..."}`, deleted once
+run); a page answers with `beacon.send("devLog", {...})` into beacon.log.
 
 ## Windows and settings
 

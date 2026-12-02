@@ -156,6 +156,11 @@ pub fn hide_code() {
     }
 }
 
+/// Something another thread knows changed (purchases): refresh the tray tip and Settings.
+pub fn refresh() {
+    post_to_tray(WM_REFRESH);
+}
+
 pub fn session_started(s: Session) {
     if let Some(ui) = UI.get() {
         ui.store.touch(&s.device_id);
@@ -490,6 +495,13 @@ fn settings_state(controls_changed: bool) -> Value {
         "anywhereAllowed": s.anywhere_allowed,
         "anywhereEnabled": s.anywhere_enabled_by_device,
         "anywhereRegistered": crate::anywhere::is_registered(),
+        "purchase": crate::purchases::settings_json(&|kind: &str, id: &str| {
+            if kind == "host" {
+                crate::viewer::computer_name_for(id)
+            } else {
+                ui.store.device_list().into_iter().find(|d| d.id == id).map(|d| d.name)
+            }
+        }),
         "controls": crate::controls::get(),
         "controlsChanged": controls_changed,
         "keyNames": key_names(),
@@ -549,8 +561,29 @@ fn on_page_message(page: Page, msg: Value) {
     match (page, cmd) {
         (_, "openUrl") => open_url(&str_of("url")),
         (_, "close") => web::close(page),
+        #[cfg(feature = "dev-harness")]
+        (_, "devLog") => log::info!("dev-eval {:?}: {}", page, msg),
 
-        (Page::Settings, "loaded") => web::post(Page::Settings, &settings_state(true)),
+        (Page::Settings, "loaded") => {
+            web::post(Page::Settings, &settings_state(true));
+            crate::purchases::refresh(std::time::Duration::from_secs(30));
+        }
+        (Page::Settings, "activateLicence") => {
+            let key = str_of("key");
+            std::thread::spawn(move || {
+                let result = crate::purchases::activate(&key);
+                post_page(Page::Settings, json!({ "type": "licenceResult", "ok": result.is_ok(), "error": result.err() }), false);
+                refresh();
+            });
+        }
+        (Page::Settings, "removeLink") => {
+            let targets: Vec<Value> = msg.get("targets").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            std::thread::spawn(move || {
+                let result = crate::purchases::remove(&targets);
+                post_page(Page::Settings, json!({ "type": "linkRemoved", "ok": result.is_ok(), "error": result.err() }), false);
+                refresh();
+            });
+        }
         (Page::Settings, "set") => {
             let value = msg.get("value").cloned().unwrap_or(Value::Null);
             match str_of("key").as_str() {
@@ -699,6 +732,36 @@ fn on_page_message(page: Page, msg: Value) {
     }
 }
 
+#[cfg(feature = "dev-harness")]
+const DEV_EVAL_TIMER: usize = 77;
+
+/// Test builds only: `%APPDATA%\Beacon\dev-eval.json` = `{"page": "settings", "open": bool,
+/// "js": "..."}` runs that JavaScript in the page, then the file is deleted. A page reports back
+/// with `beacon.send("devLog", {...})`, which lands in beacon.log.
+#[cfg(feature = "dev-harness")]
+fn dev_eval() {
+    let path = crate::logging::data_dir().join("dev-eval.json");
+    let Ok(bytes) = std::fs::read(&path) else { return };
+    let _ = std::fs::remove_file(&path);
+    let Ok(v) = serde_json::from_slice::<Value>(crate::logging::strip_bom(&bytes)) else {
+        log::warn!("dev-eval: not JSON");
+        return;
+    };
+    let page = match v.get("page").and_then(|p| p.as_str()).unwrap_or("settings") {
+        "viewer" => Page::Viewer,
+        "pairing" => Page::Pairing,
+        "picker" => Page::Picker,
+        "welcome" => Page::Welcome,
+        _ => Page::Settings,
+    };
+    if v.get("open").and_then(|o| o.as_bool()).unwrap_or(false) {
+        web::open(page);
+    }
+    if let Some(js) = v.get("js").and_then(|j| j.as_str()) {
+        web::eval(page, js);
+    }
+}
+
 fn on_page_closed(page: Page) {
     match page {
         Page::Settings => {
@@ -774,6 +837,11 @@ unsafe extern "system" fn tray_proc(window: HWND, msg: u32, wparam: WPARAM, lpar
             }
             LRESULT(0)
         }
+        #[cfg(feature = "dev-harness")]
+        WM_TIMER if wparam.0 == DEV_EVAL_TIMER => {
+            dev_eval();
+            LRESULT(0)
+        }
         WM_SETTINGCHANGE => {
             web::theme_changed();
             DefWindowProcW(window, msg, wparam, lparam)
@@ -827,6 +895,8 @@ pub fn start(host: Arc<Host>, store: Arc<DpapiStore>, actions: UiActions) {
                 log::warn!("could not add the notification-area icon");
             }
             register_hotkey();
+            #[cfg(feature = "dev-harness")]
+            SetTimer(Some(window), DEV_EVAL_TIMER, 500, None);
             let _ = tx.send(());
             if !settings::get().onboarding_done {
                 let _ = PostMessageW(Some(window), WM_OPEN_WELCOME, WPARAM(0), LPARAM(0));

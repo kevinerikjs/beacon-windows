@@ -10,7 +10,7 @@ pub const DAILY_FREE_SECONDS: u64 = 30 * 60;
 pub const TRIAL_SECONDS: u64 = 3 * 24 * 3600;
 /// What the person reads when today's free time is gone.
 pub const OUT_OF_TIME: &str = "Free streaming for today is used up. Beam Unlimited removes the limit.";
-pub const UNLOCK_URL: &str = "https://beamscreen.app";
+pub const UNLOCK_URL: &str = "https://beamscreen.app/buy";
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 struct Usage {

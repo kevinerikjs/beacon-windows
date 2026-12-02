@@ -36,7 +36,7 @@ static HOST: OnceLock<Arc<Host>> = OnceLock::new();
 static USAGE_OUT: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// The relay. `BEAM_ANYWHERE_URL` overrides it for development.
-fn base() -> String {
+pub(crate) fn base() -> String {
     std::env::var("BEAM_ANYWHERE_URL").unwrap_or_else(|_| DEFAULT_BASE.into()).trim_end_matches('/').to_string()
 }
 
@@ -60,7 +60,7 @@ pub fn host_id() -> String {
 }
 
 /// 64 hex chars, DPAPI-protected on disk, never shared with phones.
-fn host_key() -> String {
+pub(crate) fn host_key() -> String {
     let path = crate::logging::data_dir().join("anywhere-key.bin");
     if let Some(key) = std::fs::read(&path).ok().and_then(|b| crate::store::unprotect(&b)).and_then(|b| String::from_utf8(b).ok()) {
         if key.len() == 64 {

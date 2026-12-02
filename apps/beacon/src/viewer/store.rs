@@ -20,6 +20,9 @@ struct Entry {
     /// "windows", or None for a Mac.
     #[serde(default)]
     platform: Option<String>,
+    /// Its Beam Anywhere id (auth_success `anywhereHost`), to name it in the purchase list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    anywhere_host: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -102,12 +105,12 @@ impl ViewerStore {
         };
         let mut f = self.file.lock().unwrap();
         f.hosts.retain(|e| !e.name.eq_ignore_ascii_case(name));
-        f.hosts.push(Entry { name: name.into(), addresses: vec![address.into()], sealed: hex::encode(sealed), last_seen: now(), platform: platform.map(str::to_string) });
+        f.hosts.push(Entry { name: name.into(), addresses: vec![address.into()], sealed: hex::encode(sealed), last_seen: now(), platform: platform.map(str::to_string), anywhere_host: None });
         self.save(&f);
     }
 
     /// Records a sign-in at `address`.
-    pub fn touch(&self, name: &str, address: &str, platform: Option<&str>) {
+    pub fn touch(&self, name: &str, address: &str, platform: Option<&str>, anywhere_host: Option<&str>) {
         let mut f = self.file.lock().unwrap();
         if let Some(e) = f.hosts.iter_mut().find(|e| e.name.eq_ignore_ascii_case(name)) {
             e.addresses.retain(|a| normalise(a) != normalise(address));
@@ -115,8 +118,17 @@ impl ViewerStore {
             e.addresses.truncate(6);
             e.last_seen = now();
             e.platform = platform.map(str::to_string);
+            if anywhere_host.is_some() {
+                e.anywhere_host = anywhere_host.map(str::to_string);
+            }
             self.save(&f);
         }
+    }
+
+    /// The name of the paired computer with this Beam Anywhere id.
+    pub fn name_for_anywhere_host(&self, id: &str) -> Option<String> {
+        let f = self.file.lock().unwrap();
+        f.hosts.iter().find(|e| e.anywhere_host.as_deref() == Some(id)).map(|e| e.name.clone())
     }
 
     pub fn rename(&self, old: &str, new: &str) {

@@ -76,6 +76,8 @@ pub struct HostInfo {
     pub click_control: Option<String>,
     pub keyboard_control: Option<String>,
     pub paired_now: bool,
+    /// The host's Beam Anywhere id from auth_success, for linking purchases (BEAM-155).
+    pub anywhere_host: Option<String>,
 }
 
 /// Counters for the log and the test hook.
@@ -385,7 +387,7 @@ pub fn connect(target: &Target, store: &ViewerStore, prompt: &dyn CodePrompt, pr
         if host_name != name {
             store.rename(&name, &host_name);
         }
-        store.touch(&host_name, &target.address, ok.host_platform.as_deref());
+        store.touch(&host_name, &target.address, ok.host_platform.as_deref(), ok.anywhere_host.as_deref());
         let controls = ok.phone_controls.clone().unwrap_or_default();
         let control_with = |modes: &[&str]| controls.iter().find(|c| modes.contains(&c.mode.as_deref().unwrap_or("tap"))).map(|c| c.id.clone());
         let info = HostInfo {
@@ -401,6 +403,7 @@ pub fn connect(target: &Target, store: &ViewerStore, prompt: &dyn CodePrompt, pr
             click_control: control_with(&["click", "click_left"]),
             keyboard_control: control_with(&["keyboard"]),
             paired_now,
+            anywhere_host: ok.anywhere_host.clone().filter(|h| !h.is_empty()),
         };
         log::info!(
             "viewer: signed in to {} at {addr} ({}, {}; pointer {}, desktop input {})",
