@@ -294,6 +294,13 @@ pub fn run(host: Arc<Host>, latest: Arc<Latest>, control: Arc<VideoControl>) {
             codec = wanted_codec;
             control.restart.store(true, Ordering::SeqCst);
         }
+        // Restart only when what the encoder does changes: a cap at or above the preset's own
+        // bitrate (8 Mbps over a 6 Mbps stream) changes nothing, and each restart costs a keyframe.
+        let natural = {
+            let (w, h) = frame_size(frame.width, frame.height, &preset);
+            bitrate(w, h, preset_target(&preset).1) as u64
+        };
+        let cap = if cap >= natural { 0 } else { cap };
         if preset != active_preset || cap != active_cap {
             if chosen == "auto" && !active_preset.is_empty() && preset != active_preset {
                 log::info!("auto quality: {active_preset} -> {preset}");

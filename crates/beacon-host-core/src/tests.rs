@@ -236,7 +236,7 @@ fn media_on_v1_through_the_relay_is_capped_and_lan_is_not() {
     let relayed = Phone::connect_relayed(addr, SecureClient::authenticate("cap", secret), &host, relayed_session(0, "[]")).unwrap();
     let _relayed = sign_in_on(relayed, "cap", secret);
     assert_eq!(rec.started.lock().unwrap().last().unwrap().anywhere.as_ref().map(|a| a.session_id.as_str()), Some("s-1"));
-    assert_eq!(host.relay_bitrate_cap(), V1_RELAY_CAP_BPS, "v1 media through the relay: 3 Mbps");
+    assert_eq!(host.relay_bitrate_cap(), V1_RELAY_CAP_BPS, "v1 media through the relay: 8 Mbps");
 
     let throttled = Phone::connect_relayed(addr, SecureClient::authenticate("cap", secret), &host, relayed_session(2000, "[]")).unwrap();
     let _throttled = sign_in_on(throttled, "cap", secret);

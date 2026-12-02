@@ -30,8 +30,18 @@ const HEARTBEAT_EVERY: Duration = Duration::from_secs(2);
 /// No frame from the client for this long ends the session.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Media on v1 through the Beam Anywhere relay (rtc2 failed or not up yet): it flows through
-/// the relay's Durable Object, so it stays small (BEAM-ANYWHERE.md).
-pub const V1_RELAY_CAP_BPS: u64 = 3_000_000;
+/// the relay's Durable Object. 8 Mbps keeps 1080p watchable without the 720p lock a 3 Mbps
+/// cap forced (BEAM-ANYWHERE.md).
+pub const V1_RELAY_CAP_BPS: u64 = 8_000_000;
+/// How long rtc2 may go without a frame acknowledgement before media falls back to v1. A
+/// relayed path (TURN, cellular) needs longer: the first keyframe after the switch can take
+/// most of a second to cross it.
+const STALL_LAN: Duration = Duration::from_millis(700);
+const STALL_RELAYED: Duration = Duration::from_secs(3);
+/// A Beam Anywhere session whose rtc2 failed tries again this long after, up to twice, so it
+/// doesn't spend the whole session on the slower v1 relay.
+const RTC_RETRY_AFTER: Duration = Duration::from_secs(5);
+const RTC_RETRIES: u8 = 2;
 /// How long a relayed session's rtc2 offer waits for srflx and relay candidates.
 const GATHER_WAIT: Duration = Duration::from_secs(2);
 /// A relayed session reports its TURN bytes this often while a relay carries it.
@@ -126,6 +136,9 @@ struct Client {
     /// Dropping video until the next keyframe after a full queue.
     waiting_for_keyframe: AtomicBool,
     anywhere: Option<AnywhereSession>,
+    /// rtc2 retries used on a Beam Anywhere session, and when media last fell back to v1.
+    rtc_retries: u8,
+    fell_back_at: Option<Instant>,
     /// Relayed bytes of rtc2 peers this session already closed (a fallback), for usage.
     relayed_bytes_closed: u64,
     last_usage_report: Instant,
@@ -428,6 +441,8 @@ impl Host {
             wants_audio: true,
             waiting_for_keyframe: AtomicBool::new(false),
             anywhere: anywhere.clone(),
+            rtc_retries: 0,
+            fell_back_at: None,
             relayed_bytes_closed: 0,
             last_usage_report: Instant::now(),
             logged_path: (0, 0),
@@ -783,6 +798,7 @@ impl Host {
         r.close();
         if let Some(c) = self.clients.lock().unwrap().get_mut(&id) {
             c.relayed_bytes_closed += r.path_stats().relayed_bytes;
+            c.fell_back_at = Some(Instant::now());
         }
         if was_ready {
             log::info!(
@@ -835,16 +851,40 @@ impl Host {
                 if tick % 4 == 0 {
                     host.check_relayed_paths();
                 }
-                let stalled: Vec<SessionId> = host
+                let stalled: Vec<(SessionId, Duration)> = host
                     .clients
                     .lock()
                     .unwrap()
                     .iter()
-                    .filter(|(_, c)| c.rtc.as_ref().map_or(false, |r| r.is_ready() && r.is_stalled(Duration::from_millis(700))))
-                    .map(|(id, _)| *id)
+                    .filter_map(|(id, c)| {
+                        let limit = if c.anywhere.is_some() { STALL_RELAYED } else { STALL_LAN };
+                        c.rtc.as_ref().filter(|r| r.is_ready() && r.is_stalled(limit)).map(|_| (*id, limit))
+                    })
                     .collect();
-                for id in stalled {
-                    host.fall_back(id, "no frame acks for 700 ms");
+                for (id, limit) in stalled {
+                    host.fall_back(id, &format!("no frame acks for {} ms", limit.as_millis()));
+                }
+                // Beam Anywhere: try rtc2 again a little after it failed.
+                let retry: Vec<(SessionId, SyncSender<Outbound>)> = {
+                    let mut clients = host.clients.lock().unwrap();
+                    clients
+                        .iter_mut()
+                        .filter(|(_, c)| {
+                            c.signed_in && c.anywhere.is_some() && c.rtc.is_none() && c.rtc_retries < RTC_RETRIES
+                                && c.fell_back_at.map_or(false, |t| t.elapsed() >= RTC_RETRY_AFTER)
+                        })
+                        .map(|(id, c)| {
+                            c.rtc_retries += 1;
+                            c.fell_back_at = None;
+                            (*id, c.tx.clone())
+                        })
+                        .collect()
+                };
+                for (id, tx) in retry {
+                    if let Some(ip) = default_route_ip() {
+                        log::info!("session {id}: trying UDP again through Beam Anywhere");
+                        host.offer_transport(id, ip, &tx);
+                    }
                 }
             });
         });
