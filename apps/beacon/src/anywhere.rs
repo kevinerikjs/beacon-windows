@@ -25,7 +25,6 @@ use tungstenite::{Message, WebSocket};
 
 pub(crate) type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 
-// LAUNCH (BEAM-154): back to https://anywhere.beamscreen.app once the custom domain is live.
 const DEFAULT_BASE: &str = "https://anywhere.beamscreen.app";
 /// Largest binary message sent to the relay. The stream is cut anywhere, boundaries mean nothing.
 const CHUNK: usize = 64 * 1024;
