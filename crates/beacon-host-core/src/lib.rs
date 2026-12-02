@@ -842,7 +842,7 @@ impl Host {
                 r.sent.load(Ordering::Relaxed), r.send_failures.load(Ordering::Relaxed), r.acks.load(Ordering::Relaxed)
             );
             let _ = tx.try_send(Outbound::Frame(Packet::new(PacketType::Control, 0, ControlMessage::transport_fallback().encode()).encode()));
-            self.replay_parameter_sets(tx);
+            self.replay_parameter_sets(&tx);
             self.delegate.keyframe_needed();
         }
     }
