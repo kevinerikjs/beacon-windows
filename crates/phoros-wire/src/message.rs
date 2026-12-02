@@ -94,6 +94,9 @@ pub struct PairingMessage {
     /// "windows" from Beacon for Windows; absent means macOS (package 1.8.0).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_platform: Option<String>,
+    /// The host's Beam Anywhere id (package 1.8.0, BEAM-154). Absent: no Beam Anywhere.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anywhere_host: Option<String>,
 }
 
 impl PairingMessage {
@@ -124,6 +127,7 @@ impl PairingMessage {
             maximum_video_dimension: None,
             supports_encryption: None,
             host_platform: None,
+            anywhere_host: None,
         }
     }
 

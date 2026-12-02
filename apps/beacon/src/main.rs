@@ -6,6 +6,8 @@
 #[cfg(windows)]
 mod aac;
 #[cfg(windows)]
+mod anywhere;
+#[cfg(windows)]
 mod app;
 #[cfg(windows)]
 mod audio;

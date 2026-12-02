@@ -29,6 +29,8 @@ pub struct HostCapabilities {
     pub supports_encryption: bool,
     /// "windows" for Beacon for Windows; None for a Mac.
     pub host_platform: Option<String>,
+    /// This host's Beam Anywhere id, shared with paired devices (BEAM-154).
+    pub anywhere_host: Option<String>,
     /// Video codecs this machine can encode, best first.
     pub video_codecs: Vec<VideoCodec>,
     /// Audio codecs this machine can encode, best first.
@@ -52,6 +54,7 @@ impl HostCapabilities {
         m.maximum_video_dimension = self.maximum_video_dimension;
         m.supports_encryption = flag(self.supports_encryption);
         m.host_platform = self.host_platform.clone();
+        m.anywhere_host = self.anywhere_host.clone();
         m
     }
 }

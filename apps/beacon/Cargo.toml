@@ -32,6 +32,8 @@ openh264 = { version = "0.9", optional = true }
 mdns-sd = "0.22"
 vigem-client = { version = "0.1", features = ["unstable_ds4"] }
 if-addrs = "0.13"
+# Beam Anywhere: the relay's WebSockets, TLS through Windows (schannel).
+tungstenite = { version = "0.26", features = ["native-tls"] }
 # Beacon's windows: HTML in the WebView2 control (web.rs).
 webview2-com = "0.38"
 windows = { version = "0.61", features = [

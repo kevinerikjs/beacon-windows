@@ -53,6 +53,25 @@ pub trait HostDelegate: Send + Sync {
 
 pub type SessionId = u64;
 
+/// A session that came through the Beam Anywhere relay (BEAM-154). The relay bridge connects to
+/// the engine over loopback and marks the connection's local port before sending a byte.
+#[derive(Clone, Debug)]
+pub struct AnywhereSession {
+    pub session_id: String,
+    /// 0 means no cap. Otherwise the most the stream may use while it goes through TURN.
+    pub relay_cap_kbps: u32,
+    /// WebRTC-shaped ICE servers JSON from the relay, for rtc2.
+    pub ice_servers: String,
+}
+
+/// The address of the interface that carries internet traffic, for rtc2 on a relayed session
+/// (its TCP connection is loopback, which says nothing about the network).
+pub fn default_route_ip() -> Option<std::net::IpAddr> {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("1.1.1.1:53").ok()?;
+    s.local_addr().ok().map(|a| a.ip())
+}
+
 #[derive(Clone, Debug)]
 pub struct SessionInfo {
     pub device_id: String,
@@ -63,6 +82,8 @@ pub struct SessionInfo {
     pub wants_audio: bool,
     pub maximum_frame_rate: Option<f64>,
     pub preferred_audio_sample_rate: Option<f64>,
+    /// Set when the session came through Beam Anywhere.
+    pub anywhere: Option<AnywhereSession>,
 }
 
 enum Outbound {
@@ -86,6 +107,7 @@ struct Client {
     wants_audio: bool,
     /// Dropping video until the next keyframe after a full queue.
     waiting_for_keyframe: AtomicBool,
+    anywhere: Option<AnywhereSession>,
 }
 
 pub struct Host {
@@ -99,6 +121,9 @@ pub struct Host {
     last_parameter_sets: Mutex<Option<(VideoCodec, Vec<u8>)>>,
     /// Offer the UDP transport after sign-in (rtc builds).
     pub offer_rtc: AtomicBool,
+    /// Loopback ports the Beam Anywhere bridge has marked, waiting for their connection.
+    anywhere_ports: Mutex<HashMap<u16, AnywhereSession>>,
+    port: Mutex<Option<u16>>,
 }
 
 impl Host {
@@ -116,6 +141,8 @@ impl Host {
             clock: Instant::now(),
             last_parameter_sets: Mutex::new(None),
             offer_rtc: AtomicBool::new(cfg!(feature = "rtc")),
+            anywhere_ports: Mutex::new(HashMap::new()),
+            port: Mutex::new(None),
         })
     }
 
@@ -132,6 +159,7 @@ impl Host {
     pub fn listen(self: &Arc<Self>, addr: SocketAddr) -> std::io::Result<SocketAddr> {
         let listener = TcpListener::bind(addr)?;
         let bound = listener.local_addr()?;
+        *self.port.lock().unwrap() = Some(bound.port());
         let host = Arc::clone(self);
         thread::Builder::new().name("beacon-accept".into()).spawn(move || {
             for stream in listener.incoming().flatten() {
@@ -140,6 +168,16 @@ impl Host {
             }
         })?;
         Ok(bound)
+    }
+
+    /// The TCP port `listen` bound.
+    pub fn listening_port(&self) -> Option<u16> {
+        *self.port.lock().unwrap()
+    }
+
+    /// Marks the loopback connection from `local_port` as a Beam Anywhere session.
+    pub fn mark_anywhere(&self, local_port: u16, session: AnywhereSession) {
+        self.anywhere_ports.lock().unwrap().insert(local_port, session);
     }
 
     pub fn signed_in_count(&self) -> usize {
@@ -274,6 +312,7 @@ impl Host {
         let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let anywhere = if peer.ip().is_loopback() { self.anywhere_ports.lock().unwrap().remove(&peer.port()) } else { None };
         let mut decoder = FrameDecoder::new();
         let mut buf = vec![0u8; 64 * 1024];
 
@@ -326,8 +365,10 @@ impl Host {
             signed_in: false,
             wants_audio: true,
             waiting_for_keyframe: AtomicBool::new(false),
+            anywhere: anywhere.clone(),
         });
-        let local_ip = stream.local_addr().map(|a| a.ip()).ok();
+        // A relayed session's TCP leg is loopback: rtc2 uses the internet-facing interface.
+        let local_ip = if anywhere.is_some() { default_route_ip() } else { stream.local_addr().map(|a| a.ip()).ok() };
 
         let mut pairing_host = PairingHost::default();
         let mut device_name: Option<String> = None;
@@ -387,6 +428,15 @@ impl Host {
         let send = |m: &PairingMessage| {
             let _ = tx.try_send(Outbound::Frame(Packet::new(PacketType::Control, 0, m.encode()).encode()));
         };
+        // Pairing needs the code on screen in front of you: never over Beam Anywhere.
+        let relayed = self.clients.lock().unwrap().get(&id).map_or(false, |c| c.anywhere.is_some());
+        if relayed && matches!(msg.kind, PairingType::Hello | PairingType::CodeVerify) {
+            let mut m = PairingMessage::new(PairingType::PairFailed);
+            m.error = Some("Pair on the same network first, then Beam Anywhere works from anywhere.".into());
+            send(&m);
+            log::info!("refused pairing over Beam Anywhere from connection {id}");
+            return false;
+        }
         match msg.kind {
             PairingType::Hello => {
                 if let Some((challenge, code)) = pairing_host.begin(msg, &caps, Instant::now()) {
@@ -436,6 +486,7 @@ impl Host {
                             wants_audio: session.wants_audio,
                             maximum_frame_rate: session.maximum_frame_rate,
                             preferred_audio_sample_rate: session.preferred_audio_sample_rate,
+                            anywhere: self.clients.lock().unwrap().get(&id).and_then(|c| c.anywhere.clone()),
                         };
                         self.delegate.session_started(id, &info);
                         self.delegate.keyframe_needed();

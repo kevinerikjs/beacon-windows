@@ -153,6 +153,12 @@ impl HostDelegate for App {
 
     fn control(&self, session: SessionId, m: &ControlMessage) {
         match m.kind.as_str() {
+            // A paired device uses Beam Anywhere: stay registered with the relay (BEAM-154).
+            "anywhere_enable" => {
+                if m.field("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    crate::anywhere::device_enabled();
+                }
+            }
             "quality_request" => {
                 if let Some(p) = m.field("preset").and_then(|v| v.as_str()) {
                     log::info!("session {session} asks for {p}");
@@ -271,6 +277,7 @@ pub fn run() {
         device_name: Some(discovery::computer_name()),
         remote_hosts: discovery::tailscale_addresses(),
         host_platform: Some("windows".into()),
+        anywhere_host: Some(crate::anywhere::host_id()),
         supports_pointer: true,
         supports_window_selection: true,
         // Only with ViGEmBus installed (it needs x64 Windows).
@@ -313,6 +320,7 @@ pub fn run() {
         }
     }
     let _mdns = discovery::advertise(DEFAULT_PORT);
+    crate::anywhere::start(host.clone());
 
     let running = Arc::new(AtomicBool::new(true));
     if std::env::var_os("BEACON_NO_AUDIO").is_none() {

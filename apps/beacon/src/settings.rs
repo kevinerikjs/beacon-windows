@@ -42,6 +42,13 @@ pub struct Settings {
     /// The quality a stream starts at until the phone asks for another.
     pub preferred_preset: String,
     pub onboarding_done: bool,
+    /// Beam Anywhere (BEAM-154): Beacon's own switch, on by default.
+    pub anywhere_allowed: bool,
+    /// Set once a paired device said it uses Beam Anywhere. Beacon registers with the relay
+    /// only after that.
+    pub anywhere_enabled_by_device: bool,
+    /// This PC's Beam Anywhere id (32 hex chars), made once.
+    pub anywhere_host_id: String,
 }
 
 impl Default for Settings {
@@ -55,6 +62,9 @@ impl Default for Settings {
             last_window: None,
             preferred_preset: "auto".into(),
             onboarding_done: false,
+            anywhere_allowed: true,
+            anywhere_enabled_by_device: false,
+            anywhere_host_id: String::new(),
         }
     }
 }
