@@ -10,6 +10,8 @@
 //! candidates added, frames acknowledged on the realtime lane. `FAKE_ICE_FILE` names a file with
 //! the relay's `ready` message (or just its `iceServers` list) for a Beam Anywhere session;
 //! `PHOROS_ICE_POLICY=relay` then forces the TURN path. `FAKE_NO_RTC=1` ignores the offer.
+//! `FAKE_TIMELINE=1` prints frames, keyframes and video kilobytes for every second (TCP and
+//! rtc2 together): a live screen shows many frames, a frozen one only the host's resends.
 
 use beacon_host_core::phoros_wire::framing::{self, FrameDecoder};
 use beacon_host_core::phoros_wire::message::{ControlMessage, PairingMessage, PairingType, TransportOffer};
@@ -287,7 +289,20 @@ fn main() {
     let seconds: u64 = std::env::var("FAKE_SECONDS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
     let (mut next_probe, mut next_press, mut probe_id, mut press_id) = (Instant::now(), Instant::now(), 0u32, 0u32);
     let like_harness = std::env::var_os("FAKE_LIKE_HARNESS").is_some();
+    // FAKE_TIMELINE: (frames, keyframes, bytes) per second, TCP and rtc2 together.
+    let timeline = std::env::var_os("FAKE_TIMELINE").is_some();
+    let (mut tcp_bytes, mut last_tick, mut next_tick) = (0u64, (0u64, 0u64, 0u64), Instant::now() + Duration::from_secs(1));
     while start.elapsed() < Duration::from_secs(seconds) {
+        if timeline && Instant::now() >= next_tick {
+            let (rf, rk, rb) = rtc.as_ref().map_or((0, 0, 0), |r| {
+                let s = r.shared;
+                (s.frames.load(Ordering::Relaxed), s.keyframes.load(Ordering::Relaxed), s.bytes.load(Ordering::Relaxed))
+            });
+            let now = (frames as u64 + rf, keyframes as u64 + rk, tcp_bytes + rb);
+            println!("t {:>3} s: {:>3} frames, {} keyframes, {:>5} KB", start.elapsed().as_secs(), now.0 - last_tick.0, now.1 - last_tick.1, (now.2 - last_tick.2) / 1024);
+            last_tick = now;
+            next_tick += Duration::from_secs(1);
+        }
         if like_harness && Instant::now() >= next_probe {
             probe_id += 1;
             link.send(&ControlMessage::new("clock_probe", Some(serde_json::json!({ "id": probe_id, "sentAt": start.elapsed().as_micros() as i64 }))).encode());
@@ -325,6 +340,7 @@ fn main() {
                             }
                         }
                         "transport_fallback" => println!("host fell back to TCP at {} s", start.elapsed().as_secs()),
+                        "capture_mode_changed" if timeline => println!("capture mode at {} s: {}", start.elapsed().as_secs(), m.payload.unwrap_or_default()),
                         _ => {}
                     }
                 }
@@ -332,6 +348,7 @@ fn main() {
             Some(p) => match p.kind {
                 PacketType::ParameterSets => ps += 1,
                 PacketType::VideoKeyframe | PacketType::Video => {
+                    tcp_bytes += p.payload.len() as u64;
                     if u16::from_be_bytes([p.payload[4], p.payload[5]]) == 0 {
                         frames += 1;
                         if p.kind == PacketType::VideoKeyframe {
