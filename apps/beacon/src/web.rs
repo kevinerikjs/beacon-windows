@@ -29,6 +29,8 @@ pub enum Page {
     Pairing,
     Welcome,
     Picker,
+    /// "Connect to Another Computer": Beacon as the viewer (BEAM-155).
+    Viewer,
 }
 
 impl Page {
@@ -38,6 +40,7 @@ impl Page {
             Page::Pairing => "pairing.html",
             Page::Welcome => "welcome.html",
             Page::Picker => "picker.html",
+            Page::Viewer => "viewer.html",
         }
     }
 
@@ -47,6 +50,7 @@ impl Page {
             Page::Pairing => "Pair a New Device",
             Page::Welcome => "Welcome to Beacon",
             Page::Picker => "Beam a Specific Window",
+            Page::Viewer => "Connect to Another Computer",
         }
     }
 
@@ -57,11 +61,12 @@ impl Page {
             Page::Pairing => (380, 500),
             Page::Welcome => (540, 650),
             Page::Picker => (980, 660),
+            Page::Viewer => (460, 640),
         }
     }
 
     fn resizable(self) -> bool {
-        matches!(self, Page::Picker | Page::Settings)
+        matches!(self, Page::Picker | Page::Settings | Page::Viewer)
     }
 
     fn from_hwnd(hwnd: HWND) -> Option<Page> {
@@ -123,6 +128,7 @@ const ASSETS: &[(&str, &[u8], &str)] = &[
     ("pairing.html", include_bytes!("../ui/pairing.html"), "text/html"),
     ("welcome.html", include_bytes!("../ui/welcome.html"), "text/html"),
     ("picker.html", include_bytes!("../ui/picker.html"), "text/html"),
+    ("viewer.html", include_bytes!("../ui/viewer.html"), "text/html"),
     ("beacon.css", include_bytes!("../ui/beacon.css"), "text/css"),
     ("beacon.js", include_bytes!("../ui/beacon.js"), "text/javascript"),
     ("icons.js", include_bytes!("../ui/icons.js"), "text/javascript"),
@@ -436,6 +442,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let (w, h) = match page {
                     Page::Picker => (820, 520),
                     Page::Settings => (520, 480),
+                    Page::Viewer => (420, 480),
                     other => other.size(),
                 };
                 info.ptMinTrackSize.x = (w as f64 * scale) as i32;

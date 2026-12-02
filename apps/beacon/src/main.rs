@@ -47,6 +47,10 @@ mod ui;
 #[cfg(windows)]
 mod video;
 #[cfg(windows)]
+mod viewer;
+#[cfg(windows)]
+mod viewer_entitlement;
+#[cfg(windows)]
 mod web;
 #[cfg(windows)]
 mod windows_list;

@@ -15,6 +15,10 @@ use std::sync::Mutex;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};
 
+/// Every event Beacon plays carries this in dwExtraInfo, so Beacon's own viewer on the same PC
+/// (viewing this PC by address) never takes it for the person's input and sends it back.
+pub const INJECTED_MARK: usize = 0x4245_4143; // "BEAC"
+
 // Carbon modifier bits, as Beam sends them.
 const CMD: u64 = 0x100;
 const SHIFT: u64 = 0x200;
@@ -34,7 +38,7 @@ fn send(inputs: &[INPUT]) {
 fn mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: i32) -> INPUT {
     INPUT {
         r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dy, mouseData: data as u32, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+        Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dy, mouseData: data as u32, dwFlags: flags, time: 0, dwExtraInfo: INJECTED_MARK } },
     }
 }
 
@@ -49,7 +53,7 @@ fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
         flags |= KEYEVENTF_EXTENDEDKEY;
     }
     let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) } as u16;
-    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 } } }
+    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: INJECTED_MARK } } }
 }
 
 fn unicode(unit: u16, up: bool) -> INPUT {
@@ -57,7 +61,7 @@ fn unicode(unit: u16, up: bool) -> INPUT {
     if up {
         flags |= KEYEVENTF_KEYUP;
     }
-    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0), wScan: unit, dwFlags: flags, time: 0, dwExtraInfo: 0 } } }
+    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0), wScan: unit, dwFlags: flags, time: 0, dwExtraInfo: INJECTED_MARK } } }
 }
 
 fn tap(vk: VIRTUAL_KEY) {
@@ -279,7 +283,7 @@ fn hid_input(key: &crate::hid::Key, up: bool) -> INPUT {
     if up {
         flags |= KEYEVENTF_KEYUP;
     }
-    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(key.vk), wScan: key.scan, dwFlags: flags, time: 0, dwExtraInfo: 0 } } }
+    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(key.vk), wScan: key.scan, dwFlags: flags, time: 0, dwExtraInfo: INJECTED_MARK } } }
 }
 
 /// `media_key.keyEvent`: one physical key down or up. A down for a key already held is a

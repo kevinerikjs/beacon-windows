@@ -227,7 +227,8 @@ impl HostDelegate for App {
     }
 }
 
-/// `--settings[=general|controls|display|devices]` and `--picker`: what a second launch asks
+/// `--settings[=general|controls|display|devices]`, `--picker` and `--connect` (the viewer's
+/// Connect window): what a second launch asks
 /// the running Beacon to open.
 fn open_request() -> usize {
     for a in std::env::args() {
@@ -237,6 +238,7 @@ fn open_request() -> usize {
             "--settings=display" => return 2,
             "--settings=devices" => return 3,
             "--picker" => return 9,
+            "--connect" => return 10,
             _ => {}
         }
     }
@@ -244,6 +246,16 @@ fn open_request() -> usize {
 }
 
 pub fn run() {
+    // `--view <host>`: the viewer's test hook, a process of its own beside the running Beacon.
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--view") {
+        logging::init_file("viewer.log");
+        unsafe {
+            let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        crate::viewer::run_test(&args);
+        return;
+    }
     // One Beacon per Windows account: starting it again opens Settings in the running one.
     unsafe {
         use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};

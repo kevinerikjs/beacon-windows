@@ -33,7 +33,12 @@ impl log::Log for Logger {
 }
 
 pub fn init() {
-    let file = OpenOptions::new().create(true).append(true).open(data_dir().join("beacon.log")).ok();
+    init_file("beacon.log");
+}
+
+/// Logs to another file in %APPDATA%\Beacon (the `--view` test hook uses viewer.log).
+pub fn init_file(name: &str) {
+    let file = OpenOptions::new().create(true).append(true).open(data_dir().join(name)).ok();
     let logger = Box::leak(Box::new(Logger(Mutex::new(file))));
     let _ = log::set_logger(logger);
     log::set_max_level(log::LevelFilter::Info);

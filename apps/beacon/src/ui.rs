@@ -29,6 +29,8 @@ const WM_FEEDBACK_DONE: u32 = WM_APP + 5;
 const WM_OPEN_WELCOME: u32 = WM_APP + 6;
 /// Another copy of Beacon was started: it asks this one to open Settings (wparam: tab).
 pub const WM_OPEN_SETTINGS: u32 = WM_APP + 7;
+/// Another thread queued messages for a page (`post_page`, `close_page`).
+const WM_PAGE_OPS: u32 = WM_APP + 8;
 
 const ID_STOP: usize = 10;
 const ID_PICKER: usize = 11;
@@ -36,6 +38,7 @@ const ID_PAIR: usize = 12;
 const ID_PREFERENCES: usize = 13;
 const ID_UPDATES: usize = 14;
 const ID_QUIT: usize = 15;
+const ID_CONNECT: usize = 16;
 const ID_DISPLAY_BASE: usize = 100;
 const ID_UNPAIR_BASE: usize = 200;
 const HOTKEY_ID: i32 = 1;
@@ -96,6 +99,46 @@ fn post_to_tray(msg: u32) {
 }
 
 // ---- Called from other threads ----
+
+enum PageOp {
+    Post(Page, Value, bool),
+    Close(Page),
+}
+
+static PAGE_OPS: Mutex<Vec<PageOp>> = Mutex::new(Vec::new());
+
+/// Sends a message to a page from any thread; `open` opens the window first if it is closed.
+pub fn post_page(page: Page, msg: Value, open: bool) {
+    if UI.get().is_some() {
+        PAGE_OPS.lock().unwrap().push(PageOp::Post(page, msg, open));
+        post_to_tray(WM_PAGE_OPS);
+    }
+}
+
+/// Closes a page's window from any thread.
+pub fn close_page(page: Page) {
+    if UI.get().is_some() {
+        PAGE_OPS.lock().unwrap().push(PageOp::Close(page));
+        post_to_tray(WM_PAGE_OPS);
+    }
+}
+
+fn run_page_ops() {
+    let ops = std::mem::take(&mut *PAGE_OPS.lock().unwrap());
+    for op in ops {
+        match op {
+            PageOp::Post(page, msg, open) => {
+                if open && !web::is_open(page) {
+                    web::open(page);
+                }
+                if web::is_open(page) {
+                    web::post(page, &msg);
+                }
+            }
+            PageOp::Close(page) => web::close(page),
+        }
+    }
+}
 
 pub fn show_code(device_name: &str, code: &str) {
     if let Some(ui) = UI.get() {
@@ -165,7 +208,7 @@ fn set_start_with_windows(on: bool) {
     }
 }
 
-fn open_url(url: &str) {
+pub fn open_url(url: &str) {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return;
     }
@@ -250,6 +293,10 @@ fn show_menu(window: HWND) {
         add(menu, MF_STRING, ID_PICKER, "Beam a Specific Window\u{2026}");
         separator(menu);
 
+        // Beacon as the viewer (BEAM-155)
+        add(menu, MF_STRING, ID_CONNECT, "Connect to Another Computer\u{2026}");
+        separator(menu);
+
         // Paired devices
         add(menu, MF_STRING | MF_DISABLED, 0, "Paired Devices");
         for (i, d) in paired.iter().enumerate() {
@@ -273,6 +320,7 @@ fn show_menu(window: HWND) {
         match cmd.0 as usize {
             ID_STOP => (ui.actions.stop_streaming)(),
             ID_PICKER => web::open(Page::Picker),
+            ID_CONNECT => crate::viewer::open_connect_window(),
             ID_PAIR => open_pairing(),
             ID_PREFERENCES => web::open(Page::Settings),
             ID_UPDATES => check_for_updates(),
@@ -638,6 +686,8 @@ fn on_page_message(page: Page, msg: Value) {
             web::close(Page::Welcome);
         }
 
+        (Page::Viewer, cmd) => crate::viewer::on_page_message(cmd, &msg),
+
         (Page::Picker, "loaded") | (Page::Picker, "listWindows") => push_windows(),
         (Page::Picker, "selectWindow") => {
             let id = msg.get("id").and_then(|v| v.as_u64()).map(|v| v as u32);
@@ -660,6 +710,7 @@ fn on_page_closed(page: Page) {
         Page::Welcome => {
             settings::update(|s| s.onboarding_done = true);
         }
+        Page::Viewer => crate::viewer::on_page_closed(),
         _ => {}
     }
 }
@@ -702,6 +753,10 @@ unsafe extern "system" fn tray_proc(window: HWND, msg: u32, wparam: WPARAM, lpar
             web::post(Page::Settings, &json!({ "type": "feedbackResult", "ok": ok }));
             LRESULT(0)
         }
+        WM_PAGE_OPS => {
+            run_page_ops();
+            LRESULT(0)
+        }
         WM_OPEN_WELCOME => {
             web::open(Page::Welcome);
             LRESULT(0)
@@ -709,6 +764,8 @@ unsafe extern "system" fn tray_proc(window: HWND, msg: u32, wparam: WPARAM, lpar
         WM_OPEN_SETTINGS => {
             if wparam.0 == 9 {
                 web::open(Page::Picker);
+            } else if wparam.0 == 10 {
+                crate::viewer::open_connect_window();
             } else {
                 web::open(Page::Settings);
                 let tab = ["general", "controls", "display", "devices"].get(wparam.0).copied().unwrap_or("general");

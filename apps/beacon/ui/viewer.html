@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Connect to Another Computer</title>
+<link rel="stylesheet" href="beacon.css">
+<style>
+  body { display: flex; flex-direction: column; padding: 20px; gap: 18px; overflow-y: auto; }
+  .hero { display: flex; align-items: center; gap: 12px; }
+  .hero .art { color: var(--accent); display: flex; }
+  .hero .art .icon { width: 34px; height: 34px; }
+  .hero .art .icon svg { stroke-width: 1.6; }
+  .row .icon.lead { width: 20px; height: 20px; color: var(--secondary); }
+  .row .name { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row .meta { font-size: 11px; color: var(--secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tag { font-size: 10.5px; color: var(--secondary); border: 0.5px solid var(--separator); border-radius: 4px; padding: 0 5px; margin-left: 6px; font-weight: 400; }
+  .searching { display: flex; align-items: center; gap: 10px; padding: 12px; color: var(--secondary); font-size: 12.5px; }
+  .searching .spinner { width: 16px; height: 16px; }
+  .address { display: flex; gap: 8px; padding: 10px 12px; }
+  .address .field { flex: 1; }
+  .status { display: flex; align-items: center; gap: 8px; min-height: 20px; font-size: 12.5px; color: var(--secondary); }
+  .status .spinner { width: 16px; height: 16px; }
+  .status.error { color: var(--red); align-items: flex-start; }
+  .grow { flex: 1; }
+  .free { font-size: 11px; color: var(--secondary); text-align: center; }
+  .code-input { font: 600 28px/1 var(--mono); letter-spacing: 8px; text-align: center; height: 48px; width: 100%; margin-top: 14px; }
+  .sheet-error { color: var(--red); font-size: 12px; min-height: 16px; margin-top: 8px; }
+  .alert-art { color: var(--orange); display: flex; justify-content: center; margin-bottom: 8px; }
+  .alert-art .icon { width: 34px; height: 34px; }
+</style>
+</head>
+<body>
+  <div class="hero">
+    <div class="art" id="art"></div>
+    <div>
+      <div class="title3">Connect to Another Computer</div>
+      <div class="caption">See and control a Mac or PC that runs Beacon.</div>
+    </div>
+  </div>
+
+  <div>
+    <div class="group-header">On This Network</div>
+    <div class="group" id="nearby"></div>
+  </div>
+
+  <div id="pairedSection">
+    <div class="group-header">Paired Computers</div>
+    <div class="group" id="paired"></div>
+  </div>
+
+  <div>
+    <div class="group-header">Connect by Address</div>
+    <div class="group">
+      <div class="address">
+        <input class="field" id="address" placeholder="192.168.1.20 or a Tailscale address" spellcheck="false">
+        <button class="btn primary" id="go">Connect</button>
+      </div>
+      <div class="note">Use this for a computer on Tailscale, or one that doesn't show up above.</div>
+    </div>
+  </div>
+
+  <div class="status" id="status"></div>
+  <div class="grow"></div>
+  <div class="free" id="free"></div>
+<script src="icons.js"></script>
+<script src="beacon.js"></script>
+<script>
+"use strict";
+$("#art").innerHTML = icon("monitor-smartphone");
+let S = { nearby: [], paired: [], busy: false, free: "", canStream: true };
+let codeSheet = null;
+
+function connect(address, name) {
+  if (S.busy || !address) return;
+  beacon.send("connect", { address, name: name || "" });
+}
+
+function render() {
+  const nearby = S.nearby;
+  $("#nearby").innerHTML = nearby.length
+    ? nearby.map((n, i) => `${i ? '<div class="divider"></div>' : ""}<div class="row">
+        ${icon("monitor", "lead")}
+        <div class="label"><div class="name">${esc(n.name)}${n.paired ? '<span class="tag">Paired</span>' : ""}</div>
+        <div class="meta">${esc(n.address)}</div></div>
+        <button class="btn" data-near="${i}"${S.busy ? " disabled" : ""}>${n.paired ? "Connect" : "Pair"}</button></div>`).join("")
+    : `<div class="searching">${icon("loader-circle", "spinner")}Looking for computers running Beacon…</div>`;
+  $$("[data-near]").forEach((b) => b.onclick = () => { const n = nearby[+b.dataset.near]; connect(n.address, n.name); });
+
+  const paired = S.paired;
+  $("#pairedSection").style.display = paired.length ? "" : "none";
+  $("#paired").innerHTML = paired.map((p, i) => `${i ? '<div class="divider"></div>' : ""}<div class="row">
+      ${icon(p.platform === "windows" ? "monitor" : "app-window", "lead")}
+      <div class="label"><div class="name">${esc(p.name)}</div><div class="meta">${esc(p.address || "")}</div></div>
+      <button class="plain borderless danger" data-forget="${i}">Forget</button>
+      <button class="btn" data-paired="${i}"${S.busy || !p.address ? " disabled" : ""}>Connect</button></div>`).join("");
+  $$("[data-paired]").forEach((b) => b.onclick = () => { const p = paired[+b.dataset.paired]; connect(p.address, p.name); });
+  $$("[data-forget]").forEach((b) => b.onclick = () => confirmForget(paired[+b.dataset.forget]));
+
+  $("#go").disabled = S.busy;
+  $("#free").textContent = S.free;
+}
+
+function confirmForget(p) {
+  const s = showSheet(`<div class="headline">Forget ${esc(p.name)}?</div>
+    <div class="callout secondary" style="margin-top:6px">You'll need its code to connect again.</div>
+    <div class="actions"><button class="btn" id="no">Cancel</button><button class="btn primary" id="yes" style="background:var(--red)">Forget</button></div>`, { alert: true });
+  $("#no", s.root).onclick = s.close;
+  $("#yes", s.root).onclick = () => { s.close(); beacon.send("forget", { name: p.name }); };
+}
+
+function setStatus(text, { busy = false, error = false } = {}) {
+  const el = $("#status");
+  el.className = "status" + (error ? " error" : "");
+  el.innerHTML = text ? `${busy ? icon("loader-circle", "spinner") : error ? icon("triangle-alert") : ""}<span>${esc(text)}</span>` : "";
+}
+
+function askCode(host, error) {
+  if (codeSheet) {
+    $(".sheet-error", codeSheet.root).textContent = error || "";
+    const input = $("#code", codeSheet.root);
+    input.value = "";
+    input.focus();
+    $("#pair", codeSheet.root).disabled = true;
+    return;
+  }
+  let done = false;
+  codeSheet = showSheet(`<div class="headline">Enter the Code</div>
+    <div class="callout secondary" style="margin-top:6px">Type the six-digit code shown on ${esc(host)}.</div>
+    <input class="field code-input" id="code" inputmode="numeric" maxlength="6" autocomplete="off" spellcheck="false">
+    <div class="sheet-error">${esc(error || "")}</div>
+    <div class="actions"><button class="btn" id="cancel">Cancel</button><button class="btn primary" id="pair" disabled>Pair</button></div>`,
+    { width: 340, onClose: () => { codeSheet = null; if (!done) beacon.send("cancelCode"); } });
+  const root = codeSheet.root, input = $("#code", root), pair = $("#pair", root);
+  const submit = () => {
+    const code = input.value.replace(/\D/g, "");
+    if (code.length !== 6) return;
+    done = true;
+    beacon.send("code", { code });
+    codeSheet.close();
+    setStatus("Checking the code…", { busy: true });
+  };
+  input.oninput = () => { input.value = input.value.replace(/\D/g, "").slice(0, 6); pair.disabled = input.value.length !== 6; };
+  input.onkeydown = (e) => { if (e.key === "Enter") submit(); };
+  pair.onclick = submit;
+  $("#cancel", root).onclick = () => codeSheet.close();
+}
+
+function outOfTime(text) {
+  const s = showSheet(`<div class="alert-art">${icon("timer")}</div>
+    <div class="callout">${esc(text)}</div>
+    <div class="actions"><button class="btn" id="unlock">Unlock</button><button class="btn primary" id="ok">OK</button></div>`, { alert: true });
+  $("#unlock", s.root).onclick = () => { s.close(); beacon.send("unlock"); };
+  $("#ok", s.root).onclick = s.close;
+  setStatus("");
+}
+
+beacon.on((msg) => {
+  switch (msg.type) {
+    case "state":
+      S = msg;
+      render();
+      if (!S.busy && $("#status .spinner")) setStatus("");
+      break;
+    case "status":
+      if (typeof msg.busy === "boolean") { S.busy = msg.busy; render(); }
+      setStatus(msg.text, msg);
+      break;
+    case "askCode":
+      setStatus("");
+      askCode(msg.host, msg.error);
+      break;
+    case "connected":
+      setStatus(`Connected to ${msg.name}.`);
+      break;
+    case "outOfTime":
+      outOfTime(msg.text);
+      break;
+  }
+});
+
+$("#go").onclick = () => connect($("#address").value.trim());
+$("#address").onkeydown = (e) => { if (e.key === "Enter") connect($("#address").value.trim()); };
+render();
+</script>
+</body>
+</html>
