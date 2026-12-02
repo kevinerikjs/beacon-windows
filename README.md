@@ -98,7 +98,7 @@ Files in `%APPDATA%\Beacon`: `settings.json`, `phone-controls.json`, `paired-dev
 (`--settings=controls|display|devices`, `--picker`).
 
 Check for Updates reads `https://beamscreen.app/beacon-windows/latest.json`
-(`{"version": "1.0.0", "url": "https://…"}`), which is published with the first release.
+(`{"version": "2.0.0", "url": "https://…"}`), which is published with the first release.
 
 ## Layout
 
