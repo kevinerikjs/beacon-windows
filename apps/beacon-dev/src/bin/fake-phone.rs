@@ -95,7 +95,31 @@ fn main() {
     println!("paired with {}", paired.device_name.unwrap_or_default());
     drop(link);
 
-    let mut link = Link::open(&addr, Client::authenticate(&id, secret));
+    // FAKE_AUTH_ADDR signs in somewhere else after pairing, e.g. through a Beam Anywhere bridge.
+    let auth_addr = std::env::var("FAKE_AUTH_ADDR").unwrap_or_else(|_| addr.clone());
+    if let Ok(pair_again) = std::env::var("FAKE_PAIR_VIA_AUTH_ADDR") {
+        // Pairing over the relay must be refused.
+        let _ = pair_again;
+        let mut l = Link::open(&auth_addr, Client::pair());
+        let mut h = PairingMessage::new(PairingType::Hello);
+        h.device_id = Some(format!("{id}-relay"));
+        h.device_name = Some("Fake iPhone".into());
+        l.send(&h.encode());
+        let reply = loop {
+            match l.packet() {
+                Some(p) if p.kind == PacketType::Control => {
+                    if let Some(m) = PairingMessage::parse(&p.payload) { break Some(m); }
+                }
+                Some(_) => {}
+                None => break None,
+            }
+        };
+        match reply {
+            Some(m) => println!("pairing over the relay: {:?} ({})", m.kind, m.error.unwrap_or_default()),
+            None => println!("pairing over the relay: connection closed with no reply"),
+        }
+    }
+    let mut link = Link::open(&auth_addr, Client::authenticate(&id, secret));
     let mut auth = PairingMessage::new(PairingType::AuthRequest);
     auth.device_id = Some(id.clone());
     auth.shared_secret = Some(hex::encode(secret));

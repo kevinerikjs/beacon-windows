@@ -25,7 +25,8 @@ use tungstenite::{Message, WebSocket};
 
 type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 
-const DEFAULT_BASE: &str = "https://anywhere.beamscreen.app";
+// LAUNCH (BEAM-154): back to https://anywhere.beamscreen.app once the custom domain is live.
+const DEFAULT_BASE: &str = "https://beam-anywhere.kevinerik-iin.workers.dev";
 /// Largest binary message sent to the relay. The stream is cut anywhere, boundaries mean nothing.
 const CHUNK: usize = 64 * 1024;
 
@@ -154,7 +155,8 @@ fn is_timeout(e: &tungstenite::Error) -> bool {
 }
 
 fn register_once() -> Result<(), String> {
-    let (mut ws, _) = tungstenite::connect(ws_url("/v1/host")).map_err(|e| e.to_string())?;
+    // ?host= lets the relay route straight to this PC's room.
+    let (mut ws, _) = tungstenite::connect(ws_url(&format!("/v1/host?host={}", host_id()))).map_err(|e| e.to_string())?;
     let hello = json!({
         "type": "hello", "hostID": host_id(), "hostKey": host_key(),
         "platform": "windows", "version": env!("CARGO_PKG_VERSION"),

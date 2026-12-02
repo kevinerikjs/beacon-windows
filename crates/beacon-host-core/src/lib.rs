@@ -409,6 +409,14 @@ impl Host {
         }
         let was_signed_in = removed.map_or(false, |c| c.signed_in);
         let _ = tx.try_send(Outbound::Close);
+        // Let the writer send what is queued first (an auth_failed or pair_failed with its
+        // reason), up to half a second, then close.
+        if let Ok(w) = writer.as_ref() {
+            let until = Instant::now() + Duration::from_millis(500);
+            while !w.is_finished() && Instant::now() < until {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
         let _ = stream.shutdown(std::net::Shutdown::Both);
         if was_signed_in {
             self.delegate.session_ended(id);
