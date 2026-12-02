@@ -187,7 +187,7 @@ function general() {
         : `<a id="getDriver">Get ViGEmBus…</a>`)}`)}
     ${group("Support", `
       <button class="plain row" id="feedback" style="width:100%">Send Feedback…</button>${`<div class="divider full"></div>`}
-      <div class="row links"><a href="https://beamscreen.app">Beam for iPhone</a><a href="https://beamscreen.app/guide">Setup Guide</a><a id="logs">Log Files</a></div>`)}
+      <div class="row links"><a href="https://beamscreen.app">Get Beam</a><a href="https://beamscreen.app/guide">Setup Guide</a><a id="logs">Log Files</a></div>`)}
     ${group("Open Source", `<div class="row" style="flex-direction:column;align-items:flex-start;gap:6px">
       <div class="callout">Beacon is free software, licensed under the GNU Affero General Public License v3.0.</div>
       <div class="caption">You can read every line of it, including exactly what it does with your screen.</div>
@@ -338,10 +338,10 @@ function controlsTab() {
       <div class="four"><button class="btn" id="lNew">New</button><button class="btn" id="lDup">Duplicate</button>
       <button class="btn" id="lRen"${layout.builtIn ? " disabled" : ""}>Rename</button>
       <button class="btn destructive" id="lDel"${layout.builtIn ? " disabled" : ""}>Delete</button></div>`)}
-    <div>${group("Game Controller", `<div class="row">${checkbox("pad", "Forward the iPhone's game controller to this PC", S.controllerEnabled, !S.driverInstalled)}</div>${div}
+    <div>${group("Game Controller", `<div class="row">${checkbox("pad", "Forward the game controller from Beam to this PC", S.controllerEnabled, !S.driverInstalled)}</div>${div}
       ${row("Controller Type", select("padType", [["xbox360", "Xbox 360"], ["ds4", "DualShock 4"]], S.controllerType))}`)}
       <div class="caption" style="margin:4px 0 0 2px">${S.driverInstalled
-        ? "Games on this PC see the controller paired to the iPhone. Changes apply to the next connection."
+        ? "Games on this PC see the controller you use with Beam. Changes apply to the next connection."
         : "Needs the free ViGEmBus driver, which creates the controller that games see. Install it from General, Requirements."}</div></div>
     ${group("Buttons", layout.buttons.map((b, i) => (i ? div : "") + buttonRow(layout, b, i)).join(""))}
     <button class="btn wide" id="addBtn"${layout.builtIn || layout.buttons.length >= 8 ? " disabled" : ""}>${icon("plus")}Add button</button>
@@ -677,7 +677,7 @@ function relative(secs) {
 
 function devices() {
   const list = S.devices.length === 0
-    ? `<div class="empty">${icon("smartphone")}<div class="title3">No Paired Devices</div><div>Pair an iPhone using the Beacon icon in the notification area.</div></div>`
+    ? `<div class="empty">${icon("smartphone")}<div class="title3">No Paired Devices</div><div>Pair a device using the Beacon icon in the notification area.</div></div>`
     : `<div class="list" style="max-height:330px">${S.devices.map((d) => `<div class="item${d.id === selectedDevice ? " selected" : ""}" data-dev="${esc(d.id)}">
         <span class="device-icon">${icon("smartphone")}</span>
         <span style="flex:1;min-width:0"><div class="callout">${esc(d.name)}</div><div class="caption">${d.connected ? "Connected now" : d.lastSeen ? `Last seen: ${relative(d.lastSeen)}` : "Paired"}</div></span>
@@ -688,7 +688,7 @@ function devices() {
       <div class="callout headline">Remote Access</div>
       <div style="display:flex;align-items:center;gap:8px"><span class="mono callout" style="user-select:text">${esc(S.tailscale[0])}</span>
         <button class="plain tool" id="copy" title="Copy address">${icon("copy")}</button></div>
-      <div class="caption">Paired iPhones get this automatically and use it when they're away from your network. Both devices must be signed in to the same Tailscale account.</div>
+      <div class="caption">Paired devices get this automatically and use it when they're away from your network. Both devices must be signed in to the same Tailscale account.</div>
     </div>` : "";
   return `<div class="stack" style="gap:12px">${list}
     <div class="caption">Every connection is encrypted. Nobody else on your network can see the stream or the keys you type.</div>

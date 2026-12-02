@@ -75,13 +75,13 @@
   <section class="step out-right" id="s2">
     <div class="head" style="padding:36px 0 20px;gap:10px">
       <img src="app-icon.png" alt="" style="width:60px;height:60px">
-      <h1 style="font-size:22px">Connect Your iPhone</h1>
+      <h1 style="font-size:22px">Connect Your Device</h1>
       <p style="font-size:13px">Pair once. Beam reconnects automatically whenever you're on the same Wi&#8209;Fi.</p>
     </div>
     <div class="card" id="steps"></div>
     <div class="note"><span id="shield"></span>New devices always require authorization. You control who can see your screen.</div>
     <div style="flex:1"></div>
-    <button class="cta" id="pair">Pair My iPhone Now <span id="arrow2"></span></button>
+    <button class="cta" id="pair">Pair a Device Now <span id="arrow2"></span></button>
     <div style="display:flex;justify-content:center;padding:10px 0 28px"><button class="skip" id="skip">Skip for now</button></div>
   </section>
 <script src="icons.js"></script>
@@ -103,11 +103,11 @@ function render(s) {
   $("#perms").innerHTML =
     perm(s.captureReady, "monitor", "Screen Capture", null, "Windows lets Beacon capture the screen and sound without a permission prompt. Nothing leaves this PC until a device you paired connects.", "") +
     perm(s.firewallNote === false, "wifi", "Local Network", null, "Windows may ask once to let Beacon on your network. Allow it on private networks so Beam can find this PC.", `<span class="ghost">On first use</span>`) +
-    perm(s.driverInstalled, "gamepad-2", "Game Controller", "Optional", "Lets a controller connected to your iPhone play games on this PC. Needs the free ViGEmBus driver.", `<button class="ghost" id="driver">Get Driver</button>`);
+    perm(s.driverInstalled, "gamepad-2", "Game Controller", "Optional", "Lets the game controller you use with Beam play games on this PC. Needs the free ViGEmBus driver.", `<button class="ghost" id="driver">Get Driver</button>`);
   $("#driver") && ($("#driver").onclick = () => beacon.send("openUrl", { url: "https://github.com/nefarius/ViGEmBus/releases/latest" }));
   const steps = [
-    ["download", "Download Beam on your iPhone", "The free Beam app is available on the App Store.", true],
-    ["wifi", "Same Wi-Fi network", "Make sure your iPhone and this PC are on the same local network.", false],
+    ["download", "Get Beam", "The free Beam app is on the App Store for iPhone, iPad and Apple TV.", true],
+    ["wifi", "Same Wi-Fi network", "Make sure your device and this PC are on the same local network.", false],
     ["smartphone", "Open Beam and tap your PC", `Beam finds Beacon by itself. Tap ${s.computer} to connect.`, false],
     ["lock-open", "Enter the 6-digit code", "A code appears on this PC. Type it into Beam to pair.", false],
   ];

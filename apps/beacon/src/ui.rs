@@ -227,7 +227,7 @@ fn show_menu(window: HWND) {
         } else if paired.is_empty() {
             add(menu, MF_STRING | MF_DISABLED, 0, "No devices paired");
         } else {
-            add(menu, MF_STRING | MF_DISABLED, 0, "\u{25CF}  Ready, waiting for iPhone");
+            add(menu, MF_STRING | MF_DISABLED, 0, "\u{25CF}  Ready, waiting for Beam");
         }
         separator(menu);
 

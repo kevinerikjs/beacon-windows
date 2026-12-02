@@ -133,7 +133,7 @@ impl HostDelegate for App {
         ui::session_started(ui::Session {
             id: session,
             device_id: info.device_id.clone(),
-            name: info.device_name.clone().unwrap_or_else(|| "iPhone".into()),
+            name: info.device_name.clone().unwrap_or_else(|| "Beam".into()),
         });
         if let (Some(host), Some(f)) = (self.host(), self.audio_format.lock().unwrap().as_ref()) {
             host.send_control(Some(session), &ControlMessage::audio_format_changed(f.sample_rate as f64, f.channels));

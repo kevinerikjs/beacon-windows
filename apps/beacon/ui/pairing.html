@@ -22,8 +22,8 @@
 <body>
   <div class="hero">
     <div class="art" id="art"></div>
-    <div class="title2">Pair Your iPhone</div>
-    <div class="callout secondary">Open Beam on your iPhone and enter the code shown below.</div>
+    <div class="title2">Pair a Device</div>
+    <div class="callout secondary">Open Beam and enter the code shown below.</div>
   </div>
   <div id="body"></div>
   <div class="grow"></div>
@@ -38,11 +38,11 @@ function show(code, device) {
   if (code) {
     $("#body").innerHTML = `<div style="display:flex;flex-direction:column;gap:12px;align-items:center">
       <div class="code">${esc(code.slice(0, 3))} ${esc(code.slice(3))}</div>
-      <div class="caption">Enter this code in the Beam app${device ? ` on ${esc(device)}` : " on your iPhone"}.</div></div>`;
+      <div class="caption">Enter this code in Beam${device ? ` on ${esc(device)}` : ""}.</div></div>`;
   } else {
     $("#body").innerHTML = `<div style="display:flex;flex-direction:column;align-items:center">
       ${icon("loader-circle", "spinner")}
-      <div class="callout secondary">Waiting for iPhone to initiate pairing…</div>
+      <div class="callout secondary">Waiting for Beam to start pairing…</div>
       <div class="caption" style="margin-top:14px;max-width:270px">In Beam, tap ${esc(window.pcName || "this PC")} on the home screen, or Pair Another Computer in Settings.</div></div>`;
   }
 }
