@@ -438,6 +438,9 @@ fn settings_state(controls_changed: bool) -> Value {
         "nativeEdge": native_edge,
         "devices": devices,
         "tailscale": crate::discovery::tailscale_addresses(),
+        "anywhereAllowed": s.anywhere_allowed,
+        "anywhereEnabled": s.anywhere_enabled_by_device,
+        "anywhereRegistered": crate::anywhere::is_registered(),
         "controls": crate::controls::get(),
         "controlsChanged": controls_changed,
         "keyNames": key_names(),
@@ -503,6 +506,10 @@ fn on_page_message(page: Page, msg: Value) {
             let value = msg.get("value").cloned().unwrap_or(Value::Null);
             match str_of("key").as_str() {
                 "launchAtLogin" => set_start_with_windows(value.as_bool().unwrap_or(false)),
+                "anywhereAllowed" => {
+                    settings::update(|s| s.anywhere_allowed = value.as_bool().unwrap_or(true));
+                    crate::anywhere::refresh();
+                }
                 "hotkeyEnabled" => {
                     settings::update(|s| s.hotkey_enabled = value.as_bool().unwrap_or(true));
                     register_hotkey();

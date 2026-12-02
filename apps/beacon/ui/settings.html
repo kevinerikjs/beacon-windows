@@ -690,15 +690,24 @@ function devices() {
         <button class="plain tool" id="copy" title="Copy address">${icon("copy")}</button></div>
       <div class="caption">Paired devices get this automatically and use it when they're away from your network. Both devices must be signed in to the same Tailscale account.</div>
     </div>` : "";
+  const anywhereNote = !S.anywhereAllowed ? ""
+    : !S.anywhereEnabled ? " Beacon connects to the relay once a paired device turns it on."
+    : S.anywhereRegistered ? " Ready for connections." : " Connecting to the relay…";
+  const anywhere = `<div class="divider full" style="margin:4px 0"></div>
+    <div style="display:flex;flex-direction:column;gap:6px">
+      ${checkbox("anywhere", "Allow Beam Anywhere connections", S.anywhereAllowed)}
+      <div class="caption">With Beam Anywhere, paired devices can connect from any network without Tailscale. The stream stays end-to-end encrypted.${anywhereNote}</div>
+    </div>`;
   return `<div class="stack" style="gap:12px">${list}
     <div class="caption">Every connection is encrypted. Nobody else on your network can see the stream or the keys you type.</div>
-    ${remote}</div>`;
+    ${remote}${anywhere}</div>`;
 }
 
 function bindDevices() {
   $$("[data-dev]").forEach((r) => r.onclick = () => { selectedDevice = r.dataset.dev; render(); });
   $("#unpair") && ($("#unpair").onclick = () => { beacon.send("unpair", { id: selectedDevice }); selectedDevice = null; });
   $("#copy") && ($("#copy").onclick = () => navigator.clipboard.writeText(S.tailscale[0]));
+  $("#anywhere").onchange = (e) => beacon.send("set", { key: "anywhereAllowed", value: e.target.checked });
 }
 
 // ---------- messages from the app ----------
