@@ -52,7 +52,17 @@ struct Phone {
 
 impl Phone {
     fn connect(addr: SocketAddr, client: SecureClient) -> Result<Self, secure::SecureError> {
-        let mut stream = TcpStream::connect(addr).unwrap();
+        Self::over(TcpStream::connect(addr).unwrap(), client)
+    }
+
+    /// Like the Beam Anywhere bridge: marks the connection's local port before the first byte.
+    fn connect_relayed(addr: SocketAddr, client: SecureClient, host: &Host, session: AnywhereSession) -> Result<Self, secure::SecureError> {
+        let stream = TcpStream::connect(addr).unwrap();
+        host.mark_anywhere(stream.local_addr().unwrap().port(), session);
+        Self::over(stream, client)
+    }
+
+    fn over(mut stream: TcpStream, client: SecureClient) -> Result<Self, secure::SecureError> {
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         stream.write_all(&framing::encode(&client.hello().encode())).unwrap();
         let mut decoder = FrameDecoder::new();
@@ -91,6 +101,10 @@ impl Phone {
 }
 
 fn start() -> (Arc<Host>, Arc<Recorder>, SocketAddr) {
+    start_on("127.0.0.1:0")
+}
+
+fn start_on(listen: &str) -> (Arc<Host>, Arc<Recorder>, SocketAddr) {
     let caps = HostCapabilities {
         device_name: Some("Test PC".into()),
         video_codecs: vec![VideoCodec::H264],
@@ -100,7 +114,7 @@ fn start() -> (Arc<Host>, Arc<Recorder>, SocketAddr) {
     };
     let rec = Arc::new(Recorder::default());
     let host = Host::new(caps, Arc::new(MemStore::default()), rec.clone());
-    let addr = host.listen("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = host.listen(listen.parse().unwrap()).unwrap();
     (host, rec, addr)
 }
 
@@ -127,7 +141,10 @@ fn pair(addr: SocketAddr, rec: &Recorder, device: &str) -> [u8; 32] {
 }
 
 fn sign_in(addr: SocketAddr, device: &str, secret: [u8; 32]) -> Phone {
-    let mut phone = Phone::connect(addr, SecureClient::authenticate(device, secret)).unwrap();
+    sign_in_on(Phone::connect(addr, SecureClient::authenticate(device, secret)).unwrap(), device, secret)
+}
+
+fn sign_in_on(mut phone: Phone, device: &str, secret: [u8; 32]) -> Phone {
     let mut req = PairingMessage::new(PairingType::AuthRequest);
     req.device_id = Some(device.into());
     req.shared_secret = Some(hex::encode(secret));
@@ -202,4 +219,79 @@ fn unknown_devices_and_plaintext_are_refused() {
     let body = read_frame(&mut stream, &mut decoder, &mut buf).unwrap();
     let msg = PairingMessage::parse(&Packet::parse(&body).unwrap().payload).unwrap();
     assert_eq!(msg.kind, PairingType::AuthFailed);
+}
+
+fn relayed_session(cap_kbps: u32, ice_servers: &str) -> AnywhereSession {
+    AnywhereSession { session_id: "s-1".into(), relay_cap_kbps: cap_kbps, ice_servers: ice_servers.into() }
+}
+
+#[test]
+fn media_on_v1_through_the_relay_is_capped_and_lan_is_not() {
+    let (host, rec, addr) = start();
+    host.offer_rtc.store(false, Ordering::Relaxed);
+    let secret = pair(addr, &rec, "cap");
+    let _lan = sign_in(addr, "cap", secret);
+    assert_eq!(host.relay_bitrate_cap(), 0, "a LAN session is never capped");
+
+    let relayed = Phone::connect_relayed(addr, SecureClient::authenticate("cap", secret), &host, relayed_session(0, "[]")).unwrap();
+    let _relayed = sign_in_on(relayed, "cap", secret);
+    assert_eq!(rec.started.lock().unwrap().last().unwrap().anywhere.as_ref().map(|a| a.session_id.as_str()), Some("s-1"));
+    assert_eq!(host.relay_bitrate_cap(), V1_RELAY_CAP_BPS, "v1 media through the relay: 3 Mbps");
+
+    let throttled = Phone::connect_relayed(addr, SecureClient::authenticate("cap", secret), &host, relayed_session(2000, "[]")).unwrap();
+    let _throttled = sign_in_on(throttled, "cap", secret);
+    assert_eq!(host.relay_bitrate_cap(), 2_000_000, "a lower relay cap wins");
+}
+
+#[test]
+fn min_cap_treats_zero_as_none() {
+    assert_eq!((min_cap(0, 0), min_cap(0, 5), min_cap(7, 0), min_cap(7, 5)), (0, 5, 7, 5));
+}
+
+/// The first `transport_offer` on this connection.
+#[cfg(feature = "rtc")]
+fn next_offer(phone: &mut Phone) -> TransportOffer {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let p = phone.next_packet();
+        if p.kind != PacketType::Control {
+            continue;
+        }
+        if let Some(m) = ControlMessage::parse(&p.payload).filter(|m| m.kind == "transport_offer") {
+            return TransportOffer::from_message(&m).expect("offer payload");
+        }
+    }
+    panic!("no transport_offer");
+}
+
+#[cfg(feature = "rtc")]
+#[test]
+fn rtc_offers_carry_candidates_only_for_relayed_sessions() {
+    // The engine offers rtc2 on the interface the client came in on, never loopback, so the
+    // LAN phone connects on the machine's own address.
+    let Some(route) = default_route_ip() else { return }; // no network: nothing to offer on
+    let (host, rec, any) = start_on("0.0.0.0:0");
+    let (lan_addr, addr) = (SocketAddr::new(route, any.port()), SocketAddr::from(([127, 0, 0, 1], any.port())));
+    let secret = pair(addr, &rec, "rtc");
+
+    // LAN: exactly as before, no candidate list.
+    let mut lan = sign_in(lan_addr, "rtc", secret);
+    let offer = next_offer(&mut lan);
+    assert_eq!(offer.kind, "rtc2");
+    assert_eq!(offer.candidates, None, "{offer:?}");
+    assert!(offer.address.starts_with(&format!("{route}:")), "{offer:?}");
+    let raw = serde_json::to_value(&offer).unwrap();
+    assert!(raw.get("candidates").is_none());
+
+    // Relayed (through the bridge on loopback): the ICE servers are set and the gathered
+    // candidates go in the offer. The STUN server here never answers, so gathering ends at its
+    // timeout with the host candidate.
+    let started = Instant::now();
+    let relayed = Phone::connect_relayed(addr, SecureClient::authenticate("rtc", secret), &host, relayed_session(5000, r#"[{"urls":["stun:127.0.0.1:9"]}]"#)).unwrap();
+    let mut relayed = sign_in_on(relayed, "rtc", secret);
+    let offer = next_offer(&mut relayed);
+    let candidates = offer.candidates.clone().expect("a relayed offer lists candidates");
+    assert_eq!(candidates.first(), Some(&format!("host {}", offer.address)), "{offer:?}");
+    assert!(offer.address.starts_with(&format!("{route}:")), "rtc2 uses the internet-facing interface: {offer:?}");
+    assert!(started.elapsed() < Duration::from_secs(4), "gathering waits at most {GATHER_WAIT:?}");
 }

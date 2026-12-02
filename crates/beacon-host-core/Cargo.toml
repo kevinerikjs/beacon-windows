@@ -19,3 +19,7 @@ phoros-core = { path = "../../../phoros/Core/phoros-core", optional = true }
 
 [dev-dependencies]
 hex = "0.4"
+
+# `cargo test --features rtc` off Apple platforms needs phoros-core's pure-Rust crypto.
+[target.'cfg(not(target_vendor = "apple"))'.dev-dependencies]
+phoros-core = { path = "../../../phoros/Core/phoros-core", features = ["rust-crypto"] }

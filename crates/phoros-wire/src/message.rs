@@ -183,8 +183,11 @@ impl ControlMessage {
     pub fn clock_reply(id: &Value, sent_at: &Value, received_at: i64, replied_at: i64) -> Self {
         Self::new("clock_reply", Some(json!({ "id": id, "sentAt": sent_at, "receivedAt": received_at, "repliedAt": replied_at })))
     }
-    pub fn transport_offer(kind: &str, address: &str, info: &str, host_micros: i64) -> Self {
-        Self::new("transport_offer", Some(json!({ "kind": kind, "address": address, "info": info, "hostMicros": host_micros })))
+    pub fn transport_offer(offer: &TransportOffer) -> Self {
+        Self::new("transport_offer", serde_json::to_value(offer).ok())
+    }
+    pub fn transport_answer(answer: &TransportOffer) -> Self {
+        Self::new("transport_answer", serde_json::to_value(answer).ok())
     }
     pub fn transport_fallback() -> Self { Self::new("transport_fallback", None) }
     pub fn window_list(windows: &[(u64, String, String)]) -> Self {
@@ -196,6 +199,37 @@ impl ControlMessage {
             Some((id, title, app)) => Self::new("capture_mode_changed", Some(json!({ "windowMode": true, "windowID": id, "title": title, "app": app }))),
             None => Self::new("capture_mode_changed", Some(json!({ "windowMode": false }))),
         }
+    }
+}
+
+/// The payload of `transport_offer` and `transport_answer` (wire-format.md): where the other
+/// side listens and what its transport needs (for rtc2: ICE ufrag, password and DTLS
+/// fingerprint, newline separated).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransportOffer {
+    pub kind: String,
+    pub address: String,
+    pub info: String,
+    /// The offering host's media clock in microseconds (1.4.2). Offers only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_micros: Option<i64>,
+    /// ICE candidates (1.8.0), each `"<typ> <ip:port>"` with `typ` one of `host`, `srflx`,
+    /// `relay`. `address` stays the first host candidate for older peers. Sent only when set.
+    /// A list that is not all strings is dropped, so it costs the extra paths, never the offer.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_strings")]
+    pub candidates: Option<Vec<String>>,
+}
+
+fn lenient_strings<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+    let v = Value::deserialize(d)?;
+    Ok(serde_json::from_value::<Vec<String>>(v).ok())
+}
+
+impl TransportOffer {
+    /// From a `transport_offer` / `transport_answer` control message's payload.
+    pub fn from_message(m: &ControlMessage) -> Option<Self> {
+        serde_json::from_value(m.payload.clone()?).ok()
     }
 }
 
@@ -229,6 +263,26 @@ mod tests {
         assert_eq!(m.supported_audio_codecs.unwrap().len(), 3);
         assert_eq!(m.wants_audio, Some(false));
         assert_eq!(m.maximum_frame_rate, Some(120.0));
+    }
+
+    #[test]
+    fn transport_offer_carries_candidates_only_when_set() {
+        let mut o = TransportOffer { kind: "rtc2".into(), address: "192.168.1.2:7981".into(), info: "u\np\nf".into(), host_micros: Some(5), candidates: None };
+        let v: Value = serde_json::from_slice(&ControlMessage::transport_offer(&o).encode()).unwrap();
+        assert_eq!(v, json!({"type":"transport_offer","payload":{"kind":"rtc2","address":"192.168.1.2:7981","info":"u\np\nf","hostMicros":5}}));
+        o.candidates = Some(vec!["host 192.168.1.2:7981".into(), "relay 104.30.148.39:63105".into()]);
+        let m = ControlMessage::parse(&ControlMessage::transport_answer(&o).encode()).unwrap();
+        assert_eq!(m.kind, "transport_answer");
+        assert_eq!(TransportOffer::from_message(&m), Some(o));
+    }
+
+    #[test]
+    fn a_malformed_candidate_list_is_dropped_not_the_offer() {
+        let m = ControlMessage::parse(br#"{"type":"transport_answer","payload":{"kind":"rtc2","address":"a:1","info":"i","candidates":[1,2]}}"#).unwrap();
+        let o = TransportOffer::from_message(&m).unwrap();
+        assert_eq!((o.address.as_str(), o.candidates), ("a:1", None));
+        let m = ControlMessage::parse(br#"{"type":"transport_answer","payload":{"kind":"rtc2","address":"a:1","info":"i"}}"#).unwrap();
+        assert_eq!(TransportOffer::from_message(&m).unwrap().candidates, None);
     }
 
     #[test]

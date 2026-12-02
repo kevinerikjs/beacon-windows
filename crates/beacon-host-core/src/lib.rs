@@ -6,7 +6,7 @@
 //! behind drops video until the next keyframe instead of slowing everyone down.
 
 use phoros_wire::framing::{self, FrameDecoder};
-use phoros_wire::message::{ControlMessage, PairingMessage, PairingType};
+use phoros_wire::message::{ControlMessage, PairingMessage, PairingType, TransportOffer};
 use phoros_wire::packet::{self, AudioCodec, ControllerReport, Packet, PacketType, VideoCodec};
 use phoros_wire::pairing::{self, HostCapabilities, PairOutcome, PairingHost};
 use phoros_wire::secure::{self, FrameCipher, HandshakeMessage, HandshakeType};
@@ -29,6 +29,24 @@ const QUEUE_DEPTH: usize = 2048;
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(2);
 /// No frame from the client for this long ends the session.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Media on v1 through the Beam Anywhere relay (rtc2 failed or not up yet): it flows through
+/// the relay's Durable Object, so it stays small (BEAM-ANYWHERE.md).
+pub const V1_RELAY_CAP_BPS: u64 = 3_000_000;
+/// How long a relayed session's rtc2 offer waits for srflx and relay candidates.
+const GATHER_WAIT: Duration = Duration::from_secs(2);
+/// A relayed session reports its TURN bytes this often while a relay carries it.
+const USAGE_EVERY: Duration = Duration::from_secs(60);
+
+/// Called with (Anywhere session id, relayed bytes so far) for the relay's usage accounting.
+pub type UsageReporter = Arc<dyn Fn(&str, u64) + Send + Sync>;
+
+/// The smaller of two caps where 0 means none.
+pub fn min_cap(a: u64, b: u64) -> u64 {
+    match (a, b) {
+        (0, x) | (x, 0) => x,
+        (a, b) => a.min(b),
+    }
+}
 
 /// Where pairing secrets live (Windows: DPAPI-sealed file).
 pub trait PairingStore: Send + Sync {
@@ -108,6 +126,11 @@ struct Client {
     /// Dropping video until the next keyframe after a full queue.
     waiting_for_keyframe: AtomicBool,
     anywhere: Option<AnywhereSession>,
+    /// Relayed bytes of rtc2 peers this session already closed (a fallback), for usage.
+    relayed_bytes_closed: u64,
+    last_usage_report: Instant,
+    /// The rtc2 path last logged: (local, remote) candidate types.
+    logged_path: (u32, u32),
 }
 
 pub struct Host {
@@ -124,6 +147,7 @@ pub struct Host {
     /// Loopback ports the Beam Anywhere bridge has marked, waiting for their connection.
     anywhere_ports: Mutex<HashMap<u16, AnywhereSession>>,
     port: Mutex<Option<u16>>,
+    usage_reporter: Mutex<Option<UsageReporter>>,
 }
 
 impl Host {
@@ -143,6 +167,7 @@ impl Host {
             offer_rtc: AtomicBool::new(cfg!(feature = "rtc")),
             anywhere_ports: Mutex::new(HashMap::new()),
             port: Mutex::new(None),
+            usage_reporter: Mutex::new(None),
         })
     }
 
@@ -178,6 +203,41 @@ impl Host {
     /// Marks the loopback connection from `local_port` as a Beam Anywhere session.
     pub fn mark_anywhere(&self, local_port: u16, session: AnywhereSession) {
         self.anywhere_ports.lock().unwrap().insert(local_port, session);
+    }
+
+    /// Where relayed sessions report the bytes TURN carried (the app queues a `usage` message
+    /// on its relay registration).
+    pub fn set_usage_reporter(&self, reporter: UsageReporter) {
+        *self.usage_reporter.lock().unwrap() = Some(reporter);
+    }
+
+    fn report_usage(&self, session_id: &str, bytes: u64) {
+        let reporter = self.usage_reporter.lock().unwrap().clone();
+        if let Some(r) = reporter {
+            log::info!("Beam Anywhere session {session_id}: {bytes} relayed bytes reported");
+            r(session_id, bytes);
+        }
+    }
+
+    /// The most the shared encoder may send for the Beam Anywhere sessions, in bits per
+    /// second (0: no cap). A session on rtc2 whose selected path goes through TURN gets the
+    /// relay's `relayCapKbps`; one whose media is on v1 (rtc2 not up yet, failed, or off)
+    /// flows through the relay's Durable Object and gets [`V1_RELAY_CAP_BPS`]. Direct paths
+    /// and LAN sessions are never capped here.
+    pub fn relay_bitrate_cap(&self) -> u64 {
+        let clients = self.clients.lock().unwrap();
+        let mut cap = 0u64;
+        for c in clients.values().filter(|c| c.signed_in) {
+            let Some(a) = c.anywhere.as_ref() else { continue };
+            let relay_cap = a.relay_cap_kbps as u64 * 1000;
+            let this = if c.on_rtc() {
+                if relay_cap > 0 && c.rtc_relayed() { relay_cap } else { 0 }
+            } else {
+                min_cap(V1_RELAY_CAP_BPS, relay_cap)
+            };
+            cap = min_cap(cap, this);
+        }
+        cap
     }
 
     pub fn signed_in_count(&self) -> usize {
@@ -368,6 +428,9 @@ impl Host {
             wants_audio: true,
             waiting_for_keyframe: AtomicBool::new(false),
             anywhere: anywhere.clone(),
+            relayed_bytes_closed: 0,
+            last_usage_report: Instant::now(),
+            logged_path: (0, 0),
         });
         // A relayed session's TCP leg is loopback: rtc2 uses the internet-facing interface.
         let local_ip = if anywhere.is_some() { default_route_ip() } else { stream.local_addr().map(|a| a.ip()).ok() };
@@ -406,6 +469,12 @@ impl Host {
         #[cfg(feature = "rtc")]
         if let Some(r) = removed.as_ref().and_then(|c| c.rtc.clone()) {
             r.close();
+        }
+        // A relayed session's last usage report: everything TURN carried for it.
+        if let Some(c) = removed.as_ref().filter(|c| c.signed_in) {
+            if let Some(a) = c.anywhere.as_ref() {
+                self.report_usage(&a.session_id, c.relayed_bytes());
+            }
         }
         let was_signed_in = removed.map_or(false, |c| c.signed_in);
         let _ = tx.try_send(Outbound::Close);
@@ -534,14 +603,22 @@ impl Host {
             }
             #[cfg(feature = "rtc")]
             "transport_answer" => {
-                let (Some(info), Some(addr)) = (msg.field("info").and_then(|v| v.as_str()), msg.field("address").and_then(|v| v.as_str())) else { return };
-                if msg.field("kind").and_then(|v| v.as_str()) != Some(rtc::KIND) {
+                let Some(answer) = TransportOffer::from_message(msg) else { return };
+                if answer.kind != rtc::KIND {
                     return;
                 }
-                let r = self.clients.lock().unwrap().get(&id).and_then(|c| c.rtc.clone());
+                let (r, relayed) = self.clients.lock().unwrap().get(&id).map(|c| (c.rtc.clone(), c.anywhere.is_some())).unwrap_or((None, false));
                 if let Some(r) = r {
-                    if !r.set_remote(info, addr) {
+                    if !r.set_remote(&answer.info, &answer.address) {
                         log::warn!("session {id}: transport answer not accepted");
+                        return;
+                    }
+                    // Only a relayed session runs full ICE with the client's candidates; a LAN
+                    // session stays host to host, as before.
+                    if relayed {
+                        let list = answer.candidates.unwrap_or_default();
+                        let added = r.add_remote_candidates(&list);
+                        log::info!("session {id}: client candidates {list:?} ({added} added)");
                     }
                 }
             }
@@ -593,6 +670,27 @@ impl Host {
 }
 
 impl Client {
+    /// Everything TURN carried for this session so far (closed peers plus the current one).
+    fn relayed_bytes(&self) -> u64 {
+        #[cfg(feature = "rtc")]
+        let current = self.rtc.as_ref().map_or(0, |r| r.path_stats().relayed_bytes);
+        #[cfg(not(feature = "rtc"))]
+        let current = 0;
+        self.relayed_bytes_closed + current
+    }
+
+    /// The rtc2 path in use goes through a TURN relay on either end.
+    fn rtc_relayed(&self) -> bool {
+        #[cfg(feature = "rtc")]
+        {
+            self.rtc.as_ref().map_or(false, |r| r.refresh_ice_stats().is_relayed())
+        }
+        #[cfg(not(feature = "rtc"))]
+        {
+            false
+        }
+    }
+
     fn on_rtc(&self) -> bool {
         #[cfg(feature = "rtc")]
         {
@@ -607,7 +705,9 @@ impl Client {
 
 #[cfg(feature = "rtc")]
 impl Host {
-    /// Opens a UDP peer on the interface the client used and offers it on TCP.
+    /// Opens a UDP peer on the interface the client used and offers it on TCP. A Beam Anywhere
+    /// session's peer gets the relay's ICE servers and its offer carries the gathered
+    /// candidates; a LAN session's offer is exactly as before (host candidate, no list).
     fn offer_transport(self: &Arc<Self>, id: SessionId, ip: std::net::IpAddr, tx: &SyncSender<Outbound>) {
         let weak = Arc::downgrade(self);
         let on_event: Arc<dyn Fn(rtc::RtcEvent) + Send + Sync> = Arc::new(move |ev| {
@@ -644,17 +744,31 @@ impl Host {
                 }
             }
         });
-        let Some((r, address, info)) = rtc::Rtc::open(ip, on_event) else {
+        let ice_servers = self.clients.lock().unwrap().get(&id).and_then(|c| c.anywhere.as_ref().map(|a| a.ice_servers.clone()));
+        let Some((r, address, info)) = rtc::Rtc::open(ip, ice_servers.as_deref(), on_event) else {
             log::warn!("session {id}: no UDP port free, staying on TCP");
             return;
         };
         if let Some(c) = self.clients.lock().unwrap().get_mut(&id) {
-            c.rtc = Some(r);
+            c.rtc = Some(r.clone());
         }
-        let offer = ControlMessage::transport_offer(rtc::KIND, &address, &info, self.now_micros());
-        let _ = tx.try_send(Outbound::Frame(Packet::new(PacketType::Control, 0, offer.encode()).encode()));
-        log::info!("session {id}: offered UDP on {address}");
+        let mut offer = TransportOffer { kind: rtc::KIND.into(), address: address.clone(), info, host_micros: Some(self.now_micros()), candidates: None };
         self.start_watchdog();
+        if ice_servers.is_none() {
+            let _ = tx.try_send(Outbound::Frame(Packet::new(PacketType::Control, 0, ControlMessage::transport_offer(&offer).encode()).encode()));
+            log::info!("session {id}: offered UDP on {address}");
+            return;
+        }
+        // Relayed: wait for the srflx and relay candidates off the connection's reader thread.
+        let (tx, weak) = (tx.clone(), Arc::downgrade(self));
+        let _ = thread::Builder::new().name("beacon-rtc-gather".into()).spawn(move || {
+            let gathered = r.wait_gathered(GATHER_WAIT);
+            let Some(host) = weak.upgrade() else { return };
+            offer.candidates = Some(r.local_candidates());
+            offer.host_micros = Some(host.now_micros());
+            let _ = tx.try_send(Outbound::Frame(Packet::new(PacketType::Control, 0, ControlMessage::transport_offer(&offer).encode()).encode()));
+            log::info!("session {id}: offered UDP on {address} through Beam Anywhere, candidates {:?}{}", offer.candidates.as_deref().unwrap_or_default(), if gathered { "" } else { " (gathering timed out)" });
+        });
     }
 
     /// Media back to TCP for the rest of the session.
@@ -667,6 +781,9 @@ impl Host {
         let Some(r) = r else { return };
         let was_ready = r.is_ready();
         r.close();
+        if let Some(c) = self.clients.lock().unwrap().get_mut(&id) {
+            c.relayed_bytes_closed += r.path_stats().relayed_bytes;
+        }
         if was_ready {
             log::info!(
                 "session {id}: media back to TCP ({reason}); {} frames sent on UDP, {} failed, {} acks",
@@ -680,14 +797,44 @@ impl Host {
         }
     }
 
+    /// Every second: reads each relayed session's ICE stats, logs path changes, and reports
+    /// its TURN bytes every [`USAGE_EVERY`] while a relay carries it.
+    fn check_relayed_paths(&self) {
+        let mut reports = vec![];
+        for (id, c) in self.clients.lock().unwrap().iter_mut() {
+            let (Some(a), Some(r)) = (c.anywhere.as_ref(), c.rtc.as_ref()) else { continue };
+            let stats = r.refresh_ice_stats();
+            if (stats.local_type, stats.remote_type) != c.logged_path {
+                c.logged_path = (stats.local_type, stats.remote_type);
+                log::info!(
+                    "session {id}: rtc2 path {} -> {}{}",
+                    rtc::candidate_type_name(stats.local_type), rtc::candidate_type_name(stats.remote_type),
+                    if stats.is_relayed() { " (through TURN)" } else { "" }
+                );
+            }
+            if stats.is_relayed() && c.last_usage_report.elapsed() >= USAGE_EVERY {
+                c.last_usage_report = Instant::now();
+                reports.push((a.session_id.clone(), c.relayed_bytes_closed + stats.relayed_bytes));
+            }
+        }
+        for (session, bytes) in reports {
+            self.report_usage(&session, bytes);
+        }
+    }
+
     /// Every 250 ms: a peer whose frames go unacknowledged for 700 ms falls back.
     fn start_watchdog(self: &Arc<Self>) {
         static STARTED: std::sync::Once = std::sync::Once::new();
         let weak = Arc::downgrade(self);
         STARTED.call_once(move || {
+            let mut tick = 0u64;
             let _ = thread::Builder::new().name("beacon-rtc-watchdog".into()).spawn(move || loop {
                 thread::sleep(Duration::from_millis(250));
                 let Some(host) = weak.upgrade() else { return };
+                tick += 1;
+                if tick % 4 == 0 {
+                    host.check_relayed_paths();
+                }
                 let stalled: Vec<SessionId> = host
                     .clients
                     .lock()

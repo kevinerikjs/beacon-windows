@@ -320,6 +320,8 @@ pub fn run() {
         }
     }
     let _mdns = discovery::advertise(DEFAULT_PORT);
+    // Relayed sessions report what TURN carried on the relay registration (BEAM-154).
+    host.set_usage_reporter(Arc::new(|session: &str, bytes: u64| crate::anywhere::report_usage(session, bytes)));
     crate::anywhere::start(host.clone());
 
     let running = Arc::new(AtomicBool::new(true));

@@ -5,11 +5,16 @@
 //! back to TCP for the rest of the session (one-way, as in Beacon for Mac).
 //!
 //! Lane messages are `[tag][payload]`, the same tags as Swift `PhorosPeerTransport`.
+//!
+//! A Beam Anywhere session (BEAM-154) opens the peer with the relay's ICE servers: the core then
+//! gathers server-reflexive and TURN relay candidates on the same socket, runs full ICE, and the
+//! candidate lists travel in the offer and answer. LAN sessions never set ICE servers and stay
+//! on one host candidate with ICE lite.
 
 use phoros_core::peer::*;
 use std::ffi::{c_void, CStr, CString};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -45,6 +50,36 @@ pub struct Rtc {
     pub acks: std::sync::atomic::AtomicU64,
     pub sent: std::sync::atomic::AtomicU64,
     pub send_failures: std::sync::atomic::AtomicU64,
+    /// The last ICE stats read (`refresh_ice_stats`, and once more at close).
+    local_type: AtomicU32,
+    remote_type: AtomicU32,
+    relayed_bytes: AtomicU64,
+}
+
+/// The selected path as last read from the peer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PathStats {
+    pub local_type: u32,
+    pub remote_type: u32,
+    /// Bytes this peer sent on the selected pair while either end is a relay (the usage number).
+    pub relayed_bytes: u64,
+}
+
+impl PathStats {
+    /// A TURN server carries the stream: a relay candidate on either end of the selected pair.
+    pub fn is_relayed(&self) -> bool {
+        self.local_type == PHOROS_CANDIDATE_RELAY || self.remote_type == PHOROS_CANDIDATE_RELAY
+    }
+}
+
+pub fn candidate_type_name(t: u32) -> &'static str {
+    match t {
+        PHOROS_CANDIDATE_HOST => "host",
+        PHOROS_CANDIDATE_SRFLX => "srflx",
+        PHOROS_CANDIDATE_PRFLX => "prflx",
+        PHOROS_CANDIDATE_RELAY => "relay",
+        _ => "none",
+    }
 }
 
 unsafe extern "C" fn event_cb(user: *mut c_void, kind: u32, _value: i64) {
@@ -85,7 +120,14 @@ unsafe extern "C" fn data_cb(user: *mut c_void, _channel: u32, bytes: *const u8,
 impl Rtc {
     /// Opens a host peer on `ip` (the interface the client reached us on), first free port of
     /// 7981–7990. Returns the peer, its address and its info line for the offer.
-    pub fn open(ip: IpAddr, on_event: Arc<dyn Fn(RtcEvent) + Send + Sync>) -> Option<(Arc<Rtc>, String, String)> {
+    ///
+    /// `ice_servers` (WebRTC JSON, Beam Anywhere only) is set before the socket runs, so the
+    /// core gathers srflx and relay candidates and runs full ICE. None: host candidate only.
+    pub fn open(ip: IpAddr, ice_servers: Option<&str>, on_event: Arc<dyn Fn(RtcEvent) + Send + Sync>) -> Option<(Arc<Rtc>, String, String)> {
+        let c_servers = match ice_servers {
+            Some(json) => Some(CString::new(json).ok()?),
+            None => None,
+        };
         for port in PORTS {
             let rtc = Arc::new(Rtc {
                 peer: AtomicPtr::new(std::ptr::null_mut()),
@@ -97,6 +139,9 @@ impl Rtc {
                 acks: Default::default(),
                 sent: Default::default(),
                 send_failures: Default::default(),
+                local_type: Default::default(),
+                remote_type: Default::default(),
+                relayed_bytes: Default::default(),
             });
             let addr = format!("{ip}:{port}");
             let c_addr = CString::new(addr.clone()).ok()?;
@@ -106,6 +151,12 @@ impl Rtc {
                 let p = phoros_peer_create(user, Some(event_cb), Some(data_cb), true, c_addr.as_ptr());
                 if p.is_null() {
                     return None;
+                }
+                if let Some(json) = c_servers.as_ref() {
+                    let status = phoros_peer_set_ice_servers(p, json.as_ptr());
+                    if status != 0 {
+                        log::warn!("rtc: ICE servers not accepted ({status}), host candidate only");
+                    }
                 }
                 if phoros_peer_run_own_socket(p) != 0 {
                     rtc.closed.store(true, Ordering::SeqCst);
@@ -130,6 +181,61 @@ impl Rtc {
         let p = self.peer.load(Ordering::SeqCst);
         let (Ok(i), Ok(a)) = (CString::new(info), CString::new(address)) else { return false };
         !p.is_null() && unsafe { phoros_peer_set_remote(p, i.as_ptr(), a.as_ptr(), 0) } == 0
+    }
+
+    /// Waits until candidate gathering finished, at most `timeout` (at once without ICE servers).
+    pub fn wait_gathered(&self, timeout: Duration) -> bool {
+        let p = self.peer.load(Ordering::SeqCst);
+        !p.is_null() && unsafe { phoros_peer_wait_gathered(p, timeout.as_millis() as u32) } == 0
+    }
+
+    /// The local candidates, each `"<typ> <ip:port>"`.
+    pub fn local_candidates(&self) -> Vec<String> {
+        let p = self.peer.load(Ordering::SeqCst);
+        if p.is_null() {
+            return vec![];
+        }
+        let mut buf = vec![0u8; 4096];
+        let n = unsafe { phoros_peer_local_candidates(p, buf.as_mut_ptr() as *mut _, buf.len()) };
+        if n < 0 {
+            return vec![];
+        }
+        String::from_utf8_lossy(&buf[..n as usize]).lines().map(str::to_string).filter(|l| !l.is_empty()).collect()
+    }
+
+    /// The client's candidates from its answer, after `set_remote`. Returns how many were new.
+    pub fn add_remote_candidates(&self, list: &[String]) -> u32 {
+        let p = self.peer.load(Ordering::SeqCst);
+        let Ok(text) = CString::new(list.join("\n")) else { return 0 };
+        let mut added = 0u32;
+        if p.is_null() || unsafe { phoros_peer_add_remote_candidates(p, text.as_ptr(), 0, &mut added) } != 0 {
+            return 0;
+        }
+        added
+    }
+
+    /// Reads the selected path and relayed bytes from the peer and keeps them. After close,
+    /// returns what was read last.
+    pub fn refresh_ice_stats(&self) -> PathStats {
+        let p = self.peer.load(Ordering::SeqCst);
+        if !p.is_null() {
+            let mut s = PhorosIceStats::default();
+            if unsafe { phoros_peer_ice_stats(p, &mut s) } == 0 {
+                self.local_type.store(s.local_type, Ordering::Relaxed);
+                self.remote_type.store(s.remote_type, Ordering::Relaxed);
+                self.relayed_bytes.fetch_max(s.relayed_bytes, Ordering::Relaxed);
+            }
+        }
+        self.path_stats()
+    }
+
+    /// The stats as last read, without asking the peer.
+    pub fn path_stats(&self) -> PathStats {
+        PathStats {
+            local_type: self.local_type.load(Ordering::Relaxed),
+            remote_type: self.remote_type.load(Ordering::Relaxed),
+            relayed_bytes: self.relayed_bytes.load(Ordering::Relaxed),
+        }
     }
 
     pub fn is_ready(&self) -> bool {
@@ -208,6 +314,8 @@ impl Rtc {
             return;
         }
         self.ready.store(false, Ordering::SeqCst);
+        // The last relayed bytes, for the usage report at session end.
+        self.refresh_ice_stats();
         let p = self.peer.swap(std::ptr::null_mut(), Ordering::SeqCst);
         if !p.is_null() {
             unsafe { phoros_peer_destroy(p) };

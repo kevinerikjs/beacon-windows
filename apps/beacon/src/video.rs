@@ -101,6 +101,16 @@ fn preset_target(preset: &str) -> (usize, f64) {
     }
 }
 
+/// Beam Anywhere: a stream capped at 5 Mbps or less (relay throttle, or v1 through the relay)
+/// uses 720p-class settings rather than squeezing a bigger picture into the cap.
+fn relay_preset(preset: &str, relay_cap: u64) -> String {
+    let (edge, fps) = preset_target(preset);
+    if relay_cap == 0 || relay_cap > 5_000_000 || (edge != 0 && edge <= 1280) {
+        return preset.to_string();
+    }
+    if fps > 30.0 { "720p60".into() } else { "720p30".into() }
+}
+
 /// Output size for a source of `sw` x `sh`: long edge capped by the preset and the source,
 /// the screen's aspect kept, both sides even multiples of 16 (encoders prefer them).
 pub fn frame_size(sw: usize, sh: usize, preset: &str) -> (usize, usize) {
@@ -236,6 +246,7 @@ pub fn run(host: Arc<Host>, latest: Arc<Latest>, control: Arc<VideoControl>) {
     let mut ladder = Ladder::new();
     let mut active_preset = String::new();
     let mut active_cap = 0u64;
+    let mut active_relay_cap = 0u64;
     let hevc_ok = MfEncoder::hevc_available();
     let mut codec = VideoCodec::H264;
     let mut last_ps: Vec<u8> = vec![];
@@ -263,7 +274,19 @@ pub fn run(host: Arc<Host>, latest: Arc<Latest>, control: Arc<VideoControl>) {
         }
         let chosen = control.preset.lock().unwrap().clone();
         let preset = if chosen == "auto" { ladder.step(*control.feedback.lock().unwrap()).to_string() } else { chosen.clone() };
-        let cap = control.bitrate_cap.load(Ordering::Relaxed);
+        // One encoder feeds every client, so a Beam Anywhere session on a relayed path (or on
+        // v1 through the relay) caps the stream for as long as it is relayed.
+        let relay_cap = host.relay_bitrate_cap();
+        if relay_cap != active_relay_cap {
+            if relay_cap == 0 {
+                log::info!("Beam Anywhere relay cap lifted");
+            } else {
+                log::info!("Beam Anywhere relay cap {} kbps", relay_cap / 1000);
+            }
+            active_relay_cap = relay_cap;
+        }
+        let preset = relay_preset(&preset, relay_cap);
+        let cap = beacon_host_core::min_cap(control.bitrate_cap.load(Ordering::Relaxed), relay_cap);
         let wanted_codec = if hevc_ok { host.shared_video_codec() } else { VideoCodec::H264 };
         if wanted_codec != codec {
             log::info!("video codec -> {}", wanted_codec.wire_name());
@@ -293,7 +316,8 @@ pub fn run(host: Arc<Host>, latest: Arc<Latest>, control: Arc<VideoControl>) {
             }
             last_ps.clear();
             control.keyframe.store(true, Ordering::SeqCst);
-            log::info!("encoding {}x{} at {fps} fps from a {}x{} screen ({preset})", size.0, size.1, frame.width, frame.height);
+            let kbps = if cap > 0 { bitrate(size.0, size.1, fps).min(cap.max(250_000) as u32) / 1000 } else { bitrate(size.0, size.1, fps) / 1000 };
+            log::info!("encoding {}x{} at {fps} fps, {kbps} kbps, from a {}x{} screen ({preset})", size.0, size.1, frame.width, frame.height);
         }
         let want_key = control.keyframe.swap(false, Ordering::SeqCst);
         // A static screen sends nothing new; resend now and then so a client's picture
@@ -354,7 +378,16 @@ pub fn run(host: Arc<Host>, latest: Arc<Latest>, control: Arc<VideoControl>) {
 
 #[cfg(test)]
 mod tests {
-    use super::frame_size;
+    use super::{frame_size, relay_preset};
+
+    #[test]
+    fn a_relay_cap_of_5_mbps_or_less_picks_720p() {
+        assert_eq!(relay_preset("1080p60", 0), "1080p60");
+        assert_eq!(relay_preset("1080p60", 5_000_000), "720p60");
+        assert_eq!(relay_preset("native30", 3_000_000), "720p30");
+        assert_eq!(relay_preset("480p30", 3_000_000), "480p30");
+        assert_eq!(relay_preset("1440p60", 8_000_000), "1440p60");
+    }
 
     #[test]
     fn sizes_keep_the_screen_shape() {
