@@ -1,3 +1,5 @@
 /target
 *.msi
 *.msix
+packaging/out/
+packaging/.tools/

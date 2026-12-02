@@ -102,7 +102,9 @@ function perm(ok, ic, title, badge, text, action) {
 function render(s) {
   $("#perms").innerHTML =
     perm(s.captureReady, "monitor", "Screen Capture", null, "Windows lets Beacon capture the screen and sound without a permission prompt. Nothing leaves this PC until a device you paired connects.", "") +
-    perm(s.firewallNote === false, "wifi", "Local Network", null, "Windows may ask once to let Beacon on your network. Allow it on private networks so Beam can find this PC.", `<span class="ghost">On first use</span>`) +
+    perm(s.firewallNote === false, "wifi", "Local Network", null, s.firewallNote === false
+      ? "Beacon can take connections on private networks, so Beam finds this PC on your Wi-Fi."
+      : "Windows may ask once to let Beacon on your network. Allow it on private networks so Beam can find this PC.", `<span class="ghost">On first use</span>`) +
     perm(s.driverInstalled, "gamepad-2", "Game Controller", "Optional", "Lets the game controller you use with Beam play games on this PC. Needs the free ViGEmBus driver.", `<button class="ghost" id="driver">Get Driver</button>`);
   $("#driver") && ($("#driver").onclick = () => beacon.send("openUrl", { url: "https://github.com/nefarius/ViGEmBus/releases/latest" }));
   const steps = [

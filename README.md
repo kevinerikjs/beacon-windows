@@ -6,7 +6,7 @@ speaks the Phoros wire protocol, so Beam connects to it the same way it connects
 Mac.
 
 Status: feature complete for 2.0, in testing (BEAM-151, part of Beam 4.0 / BEAM-146). Not
-released, not packaged, not pushed.
+released and not pushed; packaged for the Microsoft Store by `packaging/build-msix.ps1`.
 
 ## What it does (parity with Beacon for Mac)
 
@@ -98,7 +98,46 @@ Files in `%APPDATA%\Beacon`: `settings.json`, `phone-controls.json`, `paired-dev
 (`--settings=controls|display|devices`, `--picker`).
 
 Check for Updates reads `https://beamscreen.app/beacon-windows/latest.json`
-(`{"version": "2.0.0", "url": "https://…"}`), which is published with the first release.
+(`{"version": "2.0.0", "url": "https://…"}`) in a build without a package. The Microsoft Store
+build opens its own Store page instead (see below).
+
+## Microsoft Store package
+
+Beacon for Windows ships through the Microsoft Store only, as MSIX (Microsoft signs it).
+`packaging/` holds the manifest (`AppxManifest.xml`), the logos (`Assets/`, made by
+`make-assets.py` from Beam's 1024 px icon) and `build-msix.ps1`, which builds beacon.exe for x64
+and arm64, packs one .msix per architecture plus a .msixbundle into `packaging\out`, and gets
+makeappx, makepri and signtool from the Windows SDK or Microsoft's SDK BuildTools NuGet package.
+
+```
+.\packaging\build-msix.ps1 -TestSign -TrustTestCert   # a test package for this PC (admin for the trust step)
+.\packaging\build-msix.ps1 -IdentityName <Package/Identity/Name> -Publisher "<Package/Identity/Publisher>" `
+  -PublisherDisplayName "<PublisherDisplayName>" -DisplayName "<reserved app name>"   # for Partner Center
+```
+
+The values in angle brackets are on Partner Center's Product identity page once the app name is
+reserved. Upload `Beacon_<version>.msixbundle` unsigned. Set `BEAM_FEEDBACK_SECRET` when building
+a release so Send Feedback is marked verified (the same secret as Beacon for Mac's builds).
+Add-AppxPackage fails over SSH (access denied): install from the desktop session, for example
+through a scheduled task as the VM's README scripts do.
+
+What the package changes (`apps/beacon/src/package.rs`, the same beacon.exe runs either way):
+- Data lives in the package's `LocalState` folder instead of `%APPDATA%\Beacon`, and WebView2's
+  profile in `LocalState\WebView2`. Uninstalling removes both.
+- Launch at login is the manifest's StartupTask `BeaconStartup`, on from the first launch like
+  Beacon for Mac's login item. Turned off in Task Manager's Startup apps, only the person can turn
+  it back on, and Settings says so.
+- Check for Updates opens Beacon's page in the Store (`ms-windows-store://pdp/?PFN=`); Beacon
+  never downloads anything itself.
+- Firewall: the manifest's `windows.firewallRules` adds inbound TCP 7979, UDP 7981-7990 (rtc2)
+  and UDP 5353 (Bonjour) for beacon.exe on private and domain networks at install, so Windows
+  doesn't ask. Tailscale marks its adapter private. Beam Anywhere and the viewer only make
+  outgoing connections.
+- Capabilities: `runFullTrust`, `internetClientServer`, `privateNetworkClientServer`,
+  `graphicsCaptureProgrammatic` and `graphicsCaptureWithoutBorder` (no yellow border). SendInput,
+  WASAPI loopback and ViGEmBus need no capability in a full-trust package.
+- `WebView2Loader.dll` is inside the package next to beacon.exe. Everything else beacon.exe loads
+  is part of Windows (checked with `llvm-objdump -p`).
 
 ## Layout
 

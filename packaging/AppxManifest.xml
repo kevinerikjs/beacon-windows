@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Beacon for Windows as a Microsoft Store package (MSIX). build-msix.ps1 fills the @...@ values.
+  Identity Name, Publisher and PublisherDisplayName come from Partner Center (Product
+  identity), and DisplayName must be the name reserved there (README.md, Microsoft Store package).
+-->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap11="http://schemas.microsoft.com/appx/manifest/uap/windows10/11"
+  xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
+  xmlns:desktop2="http://schemas.microsoft.com/appx/manifest/desktop/windows10/2"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap uap11 desktop desktop2 rescap">
+
+  <Identity
+    Name="@IDENTITY_NAME@"
+    Publisher="@PUBLISHER@"
+    Version="@VERSION@"
+    ProcessorArchitecture="@ARCH@" />
+
+  <Properties>
+    <DisplayName>@DISPLAY_NAME@</DisplayName>
+    <PublisherDisplayName>@PUBLISHER_DISPLAY_NAME@</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+    <Description>Streams this PC's screen and sound to Beam on iPhone, iPad and Apple TV, and views other computers running Beacon.</Description>
+  </Properties>
+
+  <Dependencies>
+    <!-- 19041 (Windows 10 2004): screen capture without the cursor (GraphicsCaptureSession.IsCursorCaptureEnabled). -->
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+
+  <Applications>
+    <Application Id="Beacon" Executable="beacon.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="@DISPLAY_NAME@"
+        Description="Streams this PC's screen and sound to Beam on iPhone, iPad and Apple TV."
+        BackgroundColor="transparent"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png">
+        <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" Square71x71Logo="Assets\Square71x71Logo.png" Square310x310Logo="Assets\Square310x310Logo.png" ShortName="Beacon" />
+        <uap:SplashScreen Image="Assets\SplashScreen.png" />
+      </uap:VisualElements>
+      <Extensions>
+        <!-- Launch at login, on by default like Beacon for Mac. Settings, General turns it off and on;
+             Task Manager's Startup apps has the last word (package.rs). -->
+        <desktop:Extension Category="windows.startupTask" Executable="beacon.exe" EntryPoint="Windows.FullTrustApplication">
+          <desktop:StartupTask TaskId="BeaconStartup" Enabled="true" DisplayName="Beacon" />
+        </desktop:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+
+  <Extensions>
+    <!-- A packaged app can't add firewall rules at run time; these come with the install and go
+         with the uninstall. Beam on the same network or on Tailscale (which marks its adapter
+         private) reaches: TCP 7979 (Phoros), UDP 7981-7990 (rtc2 media), UDP 5353 (Bonjour,
+         mdns-sd). Beam Anywhere needs nothing: the relay is an outgoing connection. -->
+    <desktop2:Extension Category="windows.firewallRules">
+      <desktop2:FirewallRules Executable="beacon.exe">
+        <desktop2:Rule Direction="in" IPProtocol="TCP" Profile="domainAndPrivate" LocalPortMin="7979" LocalPortMax="7979" />
+        <desktop2:Rule Direction="in" IPProtocol="UDP" Profile="domainAndPrivate" LocalPortMin="7981" LocalPortMax="7990" />
+        <desktop2:Rule Direction="in" IPProtocol="UDP" Profile="domainAndPrivate" LocalPortMin="5353" LocalPortMax="5353" />
+      </desktop2:FirewallRules>
+    </desktop2:Extension>
+  </Extensions>
+
+  <Capabilities>
+    <Capability Name="internetClientServer" />
+    <Capability Name="privateNetworkClientServer" />
+    <!-- Screen capture of a monitor or window Beacon picks (not the picker), without the yellow border. -->
+    <uap11:Capability Name="graphicsCaptureProgrammatic" />
+    <uap11:Capability Name="graphicsCaptureWithoutBorder" />
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>

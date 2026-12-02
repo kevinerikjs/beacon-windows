@@ -5,9 +5,13 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+/// `%APPDATA%\Beacon`, or the package's LocalState folder in the Microsoft Store build
+/// (package.rs): Windows would quietly move a packaged app's AppData writes to a private
+/// copy that File Explorer can't open from "Log Files".
 pub fn data_dir() -> PathBuf {
-    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    let dir = base.join("Beacon");
+    let dir = crate::package::local_state().unwrap_or_else(|| {
+        std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")).join("Beacon")
+    });
     let _ = std::fs::create_dir_all(&dir);
     dir
 }

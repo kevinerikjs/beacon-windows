@@ -227,8 +227,13 @@ fn environment() -> windows::core::Result<ICoreWebView2Environment> {
     if let Some(env) = ENV.with(|e| e.borrow().clone()) {
         return Ok(env);
     }
-    // Program Files isn't writable: WebView2's profile goes to %LOCALAPPDATA%\Beacon.
-    let data = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(crate::logging::data_dir).join("Beacon").join("WebView2");
+    // Program Files isn't writable: WebView2's profile goes to %LOCALAPPDATA%\Beacon, or to
+    // the package's own folder in the Store build.
+    let data = if crate::package::is_packaged() {
+        crate::logging::data_dir().join("WebView2")
+    } else {
+        std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(crate::logging::data_dir).join("Beacon").join("WebView2")
+    };
     let _ = std::fs::create_dir_all(&data);
     let data = HSTRING::from(data.as_os_str());
     let (tx, rx) = mpsc::channel();

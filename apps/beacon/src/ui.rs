@@ -198,11 +198,18 @@ pub fn dark_mode() -> bool {
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
 fn starts_with_windows() -> bool {
+    if crate::package::is_packaged() {
+        return crate::package::startup_state().0;
+    }
     let mut size = 0u32;
     unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, w!("Beacon"), RRF_RT_REG_SZ, None, None, Some(&mut size)).is_ok() }
 }
 
 fn set_start_with_windows(on: bool) {
+    if crate::package::is_packaged() {
+        crate::package::set_starts_at_login(on);
+        return;
+    }
     unsafe {
         if on {
             let exe = std::env::current_exe().map(|p| format!("\"{}\"", p.display())).unwrap_or_default();
@@ -382,8 +389,17 @@ fn version_tuple(v: &str) -> Vec<u32> {
     v.split('.').map(|p| p.trim().parse().unwrap_or(0)).collect()
 }
 
-/// Asks beamscreen.app for the newest Beacon for Windows and offers it.
+/// Asks beamscreen.app for the newest Beacon for Windows and offers it. The Microsoft Store
+/// build never downloads an update itself (Store policy): it opens its own page in the Store,
+/// which offers the update when there is one.
 fn check_for_updates() {
+    if let Some(family) = crate::package::family_name() {
+        let url = HSTRING::from(format!("ms-windows-store://pdp/?PFN={family}"));
+        unsafe {
+            ShellExecuteW(None, w!("open"), &url, None, None, SW_SHOWNORMAL);
+        }
+        return;
+    }
     std::thread::spawn(|| {
         let current = env!("CARGO_PKG_VERSION");
         let result = crate::http::request("GET", "/beacon-windows/latest.json", &[("Accept", "application/json")], None);
@@ -469,11 +485,14 @@ fn settings_state(controls_changed: bool) -> Value {
         .filter(|w| !w.title.is_empty() && seen.insert((w.app.clone(), w.title.clone())))
         .map(|w| json!({ "app": w.app, "title": w.title }))
         .collect();
+    let login = if crate::package::is_packaged() { crate::package::startup_state() } else { (starts_with_windows(), false) };
     let presets: Vec<Value> = settings::PRESETS.iter().map(|p| json!({ "id": p.0, "name": p.1, "width": p.2, "fps": p.3, "mbps": p.4 })).collect();
     json!({
         "type": "state",
         "version": format!("Version {}", env!("CARGO_PKG_VERSION")),
-        "launchAtLogin": starts_with_windows(),
+        "launchAtLogin": login.0,
+        // Task Manager's Startup apps turned it off: only the person can turn it back on there.
+        "launchAtLoginBlocked": login.1,
         "hotkeyEnabled": s.hotkey_enabled,
         "hotkeyText": settings::chord_text(s.hotkey),
         "captureReady": capture_ready(),
@@ -708,6 +727,8 @@ fn on_page_message(page: Page, msg: Value) {
                 "captureReady": capture_ready(),
                 "driverInstalled": *ui.driver_installed.lock().unwrap(),
                 "computer": crate::discovery::computer_name(),
+                // The Store package brings its firewall rules (AppxManifest.xml): no prompt.
+                "firewallNote": !crate::package::is_packaged(),
             }),
         ),
         (Page::Welcome, "pairNow") => {

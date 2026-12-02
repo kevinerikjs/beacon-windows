@@ -176,7 +176,8 @@ function general() {
       <div class="caption tertiary">${esc(S.version)}</div>
     </div>
     ${purchaseGroup()}
-    ${group("Behavior", `<div class="row">${checkbox("login", "Launch Beacon at login", S.launchAtLogin)}</div>`)}
+    ${group("Behavior", `<div class="row">${checkbox("login", "Launch Beacon at login", S.launchAtLogin, S.launchAtLoginBlocked)}</div>${S.launchAtLoginBlocked
+      ? `<div class="note">Turned off in Task Manager, Startup apps. Turn Beacon on there to launch it at login.</div>` : ""}`)}
     ${group("Global Hotkey", `<div class="row">${checkbox("hotkeyOn", "Toggle window mode from anywhere", S.hotkeyEnabled)}</div>${div}
       ${row("Shortcut", `<button class="btn mono${recordingHotkey ? " recording" : ""}" id="hotkey" style="min-width:110px">${recordingHotkey ? "Press shortcut…" : esc(S.hotkeyText)}</button>`)}`)}
     ${group("Requirements", `

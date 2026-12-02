@@ -33,6 +33,8 @@ mod logging;
 #[cfg(windows)]
 mod mf;
 #[cfg(windows)]
+mod package;
+#[cfg(windows)]
 mod power;
 #[cfg(windows)]
 mod purchases;
