@@ -175,6 +175,14 @@ fn chord(mods: &[VIRTUAL_KEY], vk: VIRTUAL_KEY) {
     send(&v);
 }
 
+/// Modifier keys pressed and released with no other key, like a lone tap on a keyboard.
+fn press_alone(mods: &[VIRTUAL_KEY]) {
+    let mut v: Vec<INPUT> = mods.iter().map(|m| key(*m, false)).collect();
+    v.extend(mods.iter().rev().map(|m| key(*m, true)));
+    log::info!("Lone modifier press: {:?}", mods.iter().map(|m| format!("{:#04x}", m.0)).collect::<Vec<_>>());
+    send(&v);
+}
+
 fn special_key(name: &str) -> Option<VIRTUAL_KEY> {
     Some(match name {
         "escape" => VK_ESCAPE,
@@ -308,6 +316,9 @@ pub fn media_key(msg: &ControlMessage) {
         match ks {
             "\n" => chord(&mods, VK_RETURN),
             "\u{8}" => chord(&mods, VK_BACK),
+            // A modifier tapped on and off on the phone with nothing between (BEAM-151): the
+            // modifiers go down and up on their own, so the Windows key alone opens Start.
+            "" if !mods.is_empty() => press_alone(&mods),
             s if !mods.is_empty() && s.chars().count() == 1 => {
                 // A shortcut like ⌘C: press the real key so applications see Ctrl+C.
                 let ch = s.chars().next().unwrap();
