@@ -252,6 +252,7 @@ pub fn run(host: Arc<Host>, latest: Arc<Latest>, control: Arc<VideoControl>) {
     let mut last_ps: Vec<u8> = vec![];
     let mut frame_number = 0u32;
     let mut last_sent = Instant::now() - Duration::from_secs(10);
+    let mut last_key = Instant::now() - Duration::from_secs(10);
     let mut next = Instant::now();
     while control.running.load(Ordering::Relaxed) {
         next += Duration::from_secs_f64(1.0 / fps);
@@ -319,7 +320,10 @@ pub fn run(host: Arc<Host>, latest: Arc<Latest>, control: Arc<VideoControl>) {
             let kbps = if cap > 0 { bitrate(size.0, size.1, fps).min(cap.max(250_000) as u32) / 1000 } else { bitrate(size.0, size.1, fps) / 1000 };
             log::info!("encoding {}x{} at {fps} fps, {kbps} kbps, from a {}x{} screen ({preset})", size.0, size.1, frame.width, frame.height);
         }
-        let want_key = control.keyframe.swap(false, Ordering::SeqCst);
+        // A keyframe at least every 2 s, like Beacon for Mac: if one is ever lost (a transport
+        // switch, a burst of encoder restarts), the picture recovers within 2 s even on a static
+        // screen, where the 1 s resends below are deltas with nothing to build on.
+        let want_key = control.keyframe.swap(false, Ordering::SeqCst) || last_key.elapsed() >= Duration::from_secs(2);
         // A static screen sends nothing new; resend now and then so a client's picture
         // survives a lost frame, and always when a keyframe is needed.
         if frame.sequence == last_seq && !want_key && last_sent.elapsed() < Duration::from_secs(1) {
@@ -373,6 +377,9 @@ pub fn run(host: Arc<Host>, latest: Arc<Latest>, control: Arc<VideoControl>) {
         frame_number = frame_number.wrapping_add(1);
         host.broadcast_video(frame_number, host.now_micros(), key, &body);
         last_sent = Instant::now();
+        if key {
+            last_key = last_sent;
+        }
     }
 }
 
