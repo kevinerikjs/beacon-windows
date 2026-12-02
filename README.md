@@ -5,7 +5,7 @@ and Apple TV, and plays taps, keys, phone buttons and a game controller back on 
 speaks the Phoros wire protocol, so Beam connects to it the same way it connects to Beacon for
 Mac.
 
-Status: feature complete for 1.0, in testing (BEAM-151, part of Beam 4.0 / BEAM-146). Not
+Status: feature complete for 2.0, in testing (BEAM-151, part of Beam 4.0 / BEAM-146). Not
 released, not packaged, not pushed.
 
 ## What it does (parity with Beacon for Mac)
