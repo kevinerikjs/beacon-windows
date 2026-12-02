@@ -100,6 +100,22 @@ pub fn default_route_ip() -> Option<std::net::IpAddr> {
     s.local_addr().ok().map(|a| a.ip())
 }
 
+/// Whether the captured picture should include the cursor, given the `clientKind` of every
+/// signed-in session (BEAM-155). A Beacon viewer (`beacon-*`) draws its own computer's cursor,
+/// so a second one in the stream only lags behind it: the cursor stays out while every session
+/// is a Beacon viewer. Beam (no clientKind) has no cursor of its own, so it comes back as soon
+/// as one Beam client is signed in. With nobody signed in it is included (the default).
+pub fn cursor_in_capture<'a>(client_kinds: impl IntoIterator<Item = Option<&'a str>>) -> bool {
+    let mut any = false;
+    for kind in client_kinds {
+        any = true;
+        if !kind.is_some_and(|k| k.starts_with("beacon-")) {
+            return true;
+        }
+    }
+    !any
+}
+
 #[derive(Clone, Debug)]
 pub struct SessionInfo {
     pub device_id: String,

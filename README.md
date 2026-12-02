@@ -27,6 +27,7 @@ released, not packaged, not pushed.
 | Tray menu | Beacon for Mac's menu: status and Stop Streaming, Streaming Display, Beam a Specific Window…, Paired Devices (unpair, pair another), Preferences…, Check for Updates…, Quit | `Shell_NotifyIcon` |
 | Windows | Settings (General, Controls, Display, Devices), pairing code, first-run welcome, window picker with live previews, Send Feedback | HTML pages in WebView2, see below |
 | Hotkey | Ctrl+Alt+Shift+B (change it in Settings) streams the front window, or goes back to the whole screen | `RegisterHotKey` |
+| Cursor (BEAM-155) | in the picture for Beam, left out while every signed-in session is a Beacon viewer (which draws its own cursor), recomputed at each sign-in and session end | `GraphicsCaptureSession.IsCursorCaptureEnabled`, `cursor_in_capture` in host-core |
 | Platform | tells Beam it is `"windows"` (Phoros 1.8.0 `hostPlatform`) so Beam shows a PC icon and Windows key names | |
 | Desktop input (BEAM-155) | a Beacon viewer's physical keys (`keyEvent`, HID usages), `hover` and the middle button; keys a session holds are released when it ends | SendInput by scan code (`hid.rs`), `supportsDesktopInput` |
 

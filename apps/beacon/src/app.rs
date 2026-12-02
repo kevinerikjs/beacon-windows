@@ -17,6 +17,10 @@ struct App {
     audio_format: Arc<Mutex<Option<audio::AudioFormat>>>,
     latest: Arc<Latest>,
     capture: Mutex<Option<capture::Capture>>,
+    /// The clientKind of each signed-in session, for the cursor rule (BEAM-155).
+    client_kinds: Mutex<std::collections::HashMap<SessionId, Option<String>>>,
+    /// Whether the picture includes the cursor now (`cursor_in_capture`).
+    cursor: std::sync::atomic::AtomicBool,
     me: std::sync::OnceLock<std::sync::Weak<App>>,
     gamepad: crate::gamepad::Gamepad,
 }
@@ -50,6 +54,7 @@ impl App {
         drop(self.capture.lock().unwrap().take());
         match capture::start(self.latest.clone(), window, on_closed) {
             Ok(c) => {
+                c.set_cursor(self.cursor.load(Ordering::SeqCst));
                 *self.capture.lock().unwrap() = Some(c);
                 state::set_window(window);
                 // Remembered for "No default (last used)" in Settings, Display, On Connect.
@@ -64,6 +69,18 @@ impl App {
                     self.switch_capture(None);
                 }
                 false
+            }
+        }
+    }
+
+    /// Follows the cursor rule after a session signs in or leaves: out of the picture while
+    /// every session is a Beacon viewer (it draws its own), in as soon as Beam is there.
+    fn update_cursor(&self) {
+        let on = beacon_host_core::cursor_in_capture(self.client_kinds.lock().unwrap().values().map(|k| k.as_deref()));
+        if self.cursor.swap(on, Ordering::SeqCst) != on {
+            log::info!("{}", if on { "cursor back in the picture" } else { "cursor left out of the picture: only Beacon viewers, which draw their own" });
+            if let Some(c) = self.capture.lock().unwrap().as_ref() {
+                c.set_cursor(on);
             }
         }
     }
@@ -131,6 +148,8 @@ impl HostDelegate for App {
             info.audio_codec,
             info.client_kind.as_deref().map(|k| format!(", a {k} viewer")).unwrap_or_default()
         );
+        self.client_kinds.lock().unwrap().insert(session, info.client_kind.clone());
+        self.update_cursor();
         // A sleeping display gives capture nothing to send: wake it before the first frame.
         crate::power::session_started(session);
         if self.host().map(|h| h.signed_in_count()).unwrap_or(0) <= 1 {
@@ -155,6 +174,9 @@ impl HostDelegate for App {
 
     fn session_ended(&self, session: SessionId) {
         log::info!("session {session} ended");
+        if self.client_kinds.lock().unwrap().remove(&session).is_some() {
+            self.update_cursor();
+        }
         input::release_session(session);
         crate::power::session_ended(session);
         ui::session_ended(session);
@@ -321,6 +343,8 @@ pub fn run() {
         audio_format: Arc::new(Mutex::new(None)),
         latest: latest.clone(),
         capture: Mutex::new(None),
+        client_kinds: Mutex::new(std::collections::HashMap::new()),
+        cursor: std::sync::atomic::AtomicBool::new(true),
         me: std::sync::OnceLock::new(),
         gamepad: crate::gamepad::Gamepad::new(),
     });

@@ -1,4 +1,6 @@
-//! Screen capture with Windows.Graphics.Capture: the primary monitor, cursor included.
+//! Screen capture with Windows.Graphics.Capture: the primary monitor or one window. The cursor
+//! is included unless every signed-in session is a Beacon viewer, which draws its own (see
+//! `Capture::set_cursor`).
 //! Frames arrive on a capture thread whenever the screen changes; each is copied out of the
 //! GPU into a BGRA buffer and kept as the latest frame. The encoder thread takes it from there.
 //! Needs the signed-in desktop session (not session 0).
@@ -52,6 +54,16 @@ impl AgileDevice {
 pub struct Capture {
     _pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
+}
+
+impl Capture {
+    /// Includes the cursor in the captured picture or leaves it out. Takes effect on the live
+    /// session from the next frame.
+    pub fn set_cursor(&self, on: bool) {
+        if let Err(e) = self.session.SetIsCursorCaptureEnabled(on) {
+            log::warn!("cursor capture could not be turned {}: {e}", if on { "on" } else { "off" });
+        }
+    }
 }
 
 impl Drop for Capture {

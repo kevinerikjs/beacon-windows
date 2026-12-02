@@ -295,3 +295,14 @@ fn rtc_offers_carry_candidates_only_for_relayed_sessions() {
     assert!(offer.address.starts_with(&format!("{route}:")), "rtc2 uses the internet-facing interface: {offer:?}");
     assert!(started.elapsed() < Duration::from_secs(4), "gathering waits at most {GATHER_WAIT:?}");
 }
+
+#[test]
+fn the_cursor_stays_out_of_the_picture_only_while_every_session_is_a_beacon_viewer() {
+    assert!(cursor_in_capture([]), "nobody signed in: the default");
+    assert!(!cursor_in_capture([Some("beacon-windows")]));
+    assert!(!cursor_in_capture([Some("beacon-mac"), Some("beacon-windows")]));
+    assert!(cursor_in_capture([None]), "Beam has no cursor of its own");
+    assert!(cursor_in_capture([Some("beacon-mac"), None]), "one Beam client brings it back");
+    assert!(cursor_in_capture([None, Some("beacon-windows")]));
+    assert!(cursor_in_capture([Some("something-else")]), "an unknown client kind is treated like Beam");
+}
