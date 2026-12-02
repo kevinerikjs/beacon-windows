@@ -109,13 +109,15 @@ impl ViewerStore {
         self.save(&f);
     }
 
-    /// Records a sign-in at `address`.
-    pub fn touch(&self, name: &str, address: &str, platform: Option<&str>, anywhere_host: Option<&str>) {
+    /// Records a sign-in at `address` (None: through Beam Anywhere, which has no address to keep).
+    pub fn touch(&self, name: &str, address: Option<&str>, platform: Option<&str>, anywhere_host: Option<&str>) {
         let mut f = self.file.lock().unwrap();
         if let Some(e) = f.hosts.iter_mut().find(|e| e.name.eq_ignore_ascii_case(name)) {
-            e.addresses.retain(|a| normalise(a) != normalise(address));
-            e.addresses.insert(0, address.into());
-            e.addresses.truncate(6);
+            if let Some(address) = address {
+                e.addresses.retain(|a| normalise(a) != normalise(address));
+                e.addresses.insert(0, address.into());
+                e.addresses.truncate(6);
+            }
             e.last_seen = now();
             e.platform = platform.map(str::to_string);
             if anywhere_host.is_some() {
@@ -123,6 +125,12 @@ impl ViewerStore {
             }
             self.save(&f);
         }
+    }
+
+    /// The Beam Anywhere id a paired computer told us (auth_success `anywhereHost`).
+    pub fn anywhere_host(&self, name: &str) -> Option<String> {
+        let f = self.file.lock().unwrap();
+        f.hosts.iter().find(|e| e.name.eq_ignore_ascii_case(name)).and_then(|e| e.anywhere_host.clone()).filter(|h| !h.is_empty())
     }
 
     /// The name of the paired computer with this Beam Anywhere id.

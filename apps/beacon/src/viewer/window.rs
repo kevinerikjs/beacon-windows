@@ -331,7 +331,8 @@ fn register() {
 }
 
 fn title(s: &State) -> String {
-    let base = format!("{} \u{00B7} Beacon", s.info.name);
+    let via = if s.info.relayed { " \u{00B7} Through Beam Anywhere" } else { "" };
+    let base = format!("{} \u{00B7} Beacon{via}", s.info.name);
     if !s.captured {
         format!("{base} \u{00B7} Click the stream to control it")
     } else if s.hint {
@@ -376,7 +377,7 @@ pub fn run(mut session: Session, conn: Conn, info: HostInfo, preset: &str, test:
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            &HSTRING::from(format!("{} \u{00B7} Beacon", info.name)),
+            &HSTRING::from(format!("{} \u{00B7} Beacon{}", info.name, if info.relayed { " \u{00B7} Through Beam Anywhere" } else { "" })),
             WS_OVERLAPPEDWINDOW,
             x,
             y,

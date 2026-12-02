@@ -4,10 +4,15 @@
 //! rtc2, which this side accepts like Beam (phoros-core client peer, frames acknowledged on
 //! the realtime lane); when the peer ends, media is back on TCP.
 //!
+//! A paired computer that can't be reached directly is reached through Beam Anywhere when this
+//! PC has it (`relay.rs`): the relay is bridged to a loopback TCP connection, so the same
+//! encrypted session runs over it, and rtc2 gets the relay's ICE servers.
+//!
 //! Everything received goes to one [`Sink`] callback, from the reader thread and the rtc2
 //! core's thread. Everything sent goes through a writer thread, so the keyboard hook never
 //! waits on the network.
 
+use super::relay::{self, Plan};
 use super::store::ViewerStore;
 use beacon_host_core::phoros_wire::framing::{self, FrameDecoder};
 use beacon_host_core::phoros_wire::message::{ControlMessage, PairingMessage, PairingType, TransportOffer, CLIENT_KIND_BEACON_WINDOWS};
@@ -48,6 +53,8 @@ pub trait CodePrompt: Send + Sync {
     fn code(&self, host: &str, error: Option<&str>) -> Option<String>;
     /// The host showed its code (pairing started), before the first `code` call.
     fn challenge(&self, _host: &str) {}
+    /// The computer isn't reachable directly: connecting through Beam Anywhere now.
+    fn relaying(&self, _host: &str) {}
 }
 
 /// Where to connect: an address typed or found over Bonjour, with the computer's name when
@@ -78,6 +85,8 @@ pub struct HostInfo {
     pub paired_now: bool,
     /// The host's Beam Anywhere id from auth_success, for linking purchases (BEAM-155).
     pub anywhere_host: Option<String>,
+    /// The session runs through the Beam Anywhere relay.
+    pub relayed: bool,
 }
 
 /// Counters for the log and the test hook.
@@ -157,6 +166,35 @@ pub fn resolve(address: &str) -> Result<SocketAddr, String> {
 
 const NO_ANSWER: &str = "The computer didn't answer. Check that Beacon is running there, then try again.";
 
+/// Why opening the encrypted connection failed.
+#[derive(Debug)]
+enum OpenError {
+    /// Nothing answered: the address isn't found, the connection is refused or times out, or it
+    /// closes before the handshake. Beam Anywhere may still reach the computer.
+    Unreachable(String),
+    /// The computer answered and refused, or answered in a way this Beacon doesn't understand.
+    Failed(String),
+}
+
+impl From<OpenError> for String {
+    fn from(e: OpenError) -> String {
+        match e {
+            OpenError::Unreachable(m) | OpenError::Failed(m) => m,
+        }
+    }
+}
+
+/// How patient one connection attempt is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Attempt {
+    /// Direct with nothing else to try: 6 s to connect, one retry.
+    Patient,
+    /// Direct with Beam Anywhere behind it: one try, 4 s to connect.
+    Quick,
+    /// The relay's loopback bridge: one try, the handshake crosses the internet twice.
+    Relay,
+}
+
 struct Link {
     s: TcpStream,
     d: FrameDecoder,
@@ -186,39 +224,46 @@ enum Opened {
 }
 
 impl Link {
-    /// Opens the encrypted connection. A host that doesn't take the connection within 6 s, or
-    /// doesn't answer the handshake within 8 s, gets one more try (a Mac on Wi-Fi sometimes
-    /// misses the first one after a quiet spell).
-    fn open(addr: SocketAddr, client: impl Fn() -> Client) -> Result<Opened, String> {
-        match Self::open_once(addr, client(), Duration::from_secs(8)) {
-            Err(e) if e == NO_ANSWER || e.contains("didn't answer") => {
-                log::info!("viewer: {addr} didn't answer; trying once more");
-                Self::open_once(addr, client(), Duration::from_secs(12))
-            }
-            other => other,
+    /// Opens the encrypted connection. With nothing else to try, a host that doesn't take the
+    /// connection within 6 s, or doesn't answer the handshake within 8 s, gets one more try (a
+    /// Mac on Wi-Fi sometimes misses the first one after a quiet spell).
+    fn open(addr: SocketAddr, client: impl Fn() -> Client, attempt: Attempt) -> Result<Opened, OpenError> {
+        match attempt {
+            Attempt::Patient => match Self::open_once(addr, client(), Duration::from_secs(6), Duration::from_secs(8)) {
+                Err(OpenError::Unreachable(e)) if e == NO_ANSWER || e.contains("didn't answer") => {
+                    log::info!("viewer: {addr} didn't answer; trying once more");
+                    Self::open_once(addr, client(), Duration::from_secs(6), Duration::from_secs(12))
+                }
+                other => other,
+            },
+            Attempt::Quick => Self::open_once(addr, client(), Duration::from_secs(4), Duration::from_secs(8)),
+            Attempt::Relay => Self::open_once(addr, client(), Duration::from_secs(6), Duration::from_secs(15)),
         }
     }
 
-    fn open_once(addr: SocketAddr, c: Client, wait: Duration) -> Result<Opened, String> {
-        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(6)).map_err(|e| match e.kind() {
-            std::io::ErrorKind::TimedOut => format!("{addr} didn't answer. Check that Beacon is running there."),
-            std::io::ErrorKind::ConnectionRefused => format!("{addr} refused the connection. Check that Beacon is running there."),
-            _ => format!("Can't reach {addr}: {e}"),
+    fn open_once(addr: SocketAddr, c: Client, connect: Duration, wait: Duration) -> Result<Opened, OpenError> {
+        use OpenError::{Failed, Unreachable};
+        let mut s = TcpStream::connect_timeout(&addr, connect).map_err(|e| {
+            Unreachable(match e.kind() {
+                std::io::ErrorKind::TimedOut => format!("{addr} didn't answer. Check that Beacon is running there."),
+                std::io::ErrorKind::ConnectionRefused => format!("{addr} refused the connection. Check that Beacon is running there."),
+                _ => format!("Can't reach {addr}: {e}"),
+            })
         })?;
         let _ = s.set_nodelay(true);
         s.set_read_timeout(Some(wait)).ok();
-        s.write_all(&framing::encode(&c.hello().encode())).map_err(|e| e.to_string())?;
+        s.write_all(&framing::encode(&c.hello().encode())).map_err(|e| Unreachable(e.to_string()))?;
         let mut d = FrameDecoder::new();
-        let reply = read_frame(&mut s, &mut d).ok_or(NO_ANSWER)?;
+        let reply = read_frame(&mut s, &mut d).ok_or_else(|| Unreachable(NO_ANSWER.into()))?;
         s.set_read_timeout(Some(Duration::from_secs(15))).ok();
-        let msg = HandshakeMessage::parse(&reply).ok_or("This computer runs a Beacon too old to connect to. Update it first.")?;
+        let msg = HandshakeMessage::parse(&reply).ok_or_else(|| Failed("This computer runs a Beacon too old to connect to. Update it first.".into()))?;
         if msg.kind == HandshakeType::Reject {
             if msg.error.as_deref() == Some(UNKNOWN_DEVICE) {
                 return Ok(Opened::Unknown);
             }
-            return Err(format!("The computer refused the connection ({}).", msg.error.unwrap_or_default()));
+            return Err(Failed(format!("The computer refused the connection ({}).", msg.error.unwrap_or_default())));
         }
-        let keys = c.finish(&msg).map_err(|_| "The computer couldn't prove it holds the pairing. Pair again.".to_string())?;
+        let keys = c.finish(&msg).map_err(|_| Failed("The computer couldn't prove it holds the pairing. Pair again.".into()))?;
         Ok(Opened::Ok(Link { s, d, sending: keys.sending, receiving: keys.receiving }))
     }
 
@@ -270,7 +315,7 @@ pub fn audio_codecs() -> Vec<String> {
 }
 
 fn pair(addr: SocketAddr, target: &Target, store: &ViewerStore, prompt: &dyn CodePrompt) -> Result<String, String> {
-    let Opened::Ok(mut link) = Link::open(addr, Client::pair)? else { return Err("The computer refused pairing.".into()) };
+    let Opened::Ok(mut link) = Link::open(addr, Client::pair, Attempt::Patient)? else { return Err("The computer refused pairing.".into()) };
     let mut hello = PairingMessage::new(PairingType::Hello);
     hello.device_id = Some(store.device_id());
     hello.device_name = Some(crate::discovery::computer_name());
@@ -337,27 +382,73 @@ fn pair(addr: SocketAddr, target: &Target, store: &ViewerStore, prompt: &dyn Cod
 }
 
 /// Connects, pairs when needed and signs in. Media starts flowing to `sink` once this returns.
+///
+/// A paired computer goes directly first (its address, LAN or Tailscale). When that fails before
+/// sign-in, or there is no address, and this PC has a running Beam Anywhere and the computer
+/// told us its Beam Anywhere id, the session goes through the relay instead.
 pub fn connect(target: &Target, store: &ViewerStore, prompt: &dyn CodePrompt, preset: &str, sink: Sink) -> Result<(Conn, HostInfo), String> {
-    let addr = resolve(&target.address)?;
+    let address = target.address.trim();
     let mut paired_now = false;
     for attempt in 0..2 {
-        let known = store.find(target.name.as_deref(), &target.address);
+        let known = store.find(target.name.as_deref(), address);
         let (name, secret) = match known {
             Some(k) => k,
             None => {
+                let addr = resolve(address)?;
                 let name = pair(addr, target, store, prompt)?;
                 paired_now = true;
-                match store.find(Some(&name), &target.address) {
+                match store.find(Some(&name), address) {
                     Some(k) => k,
                     None => return Err("The pairing couldn't be saved.".into()),
                 }
             }
         };
-        let mut link = match Link::open(addr, || Client::authenticate(&store.device_id(), secret))? {
+        let anywhere_host = store.anywhere_host(&name);
+        let relay_ok = relay::relay_possible(true, crate::purchases::anywhere_running(), anywhere_host.as_deref());
+        let Some(plan) = relay::plan(!address.is_empty(), relay_ok) else {
+            return Err(format!("There's no address for {name}. Type its address, or connect on the same network."));
+        };
+        let client = || Client::authenticate(&store.device_id(), secret);
+        let direct = match plan {
+            Plan::Relay => Err(OpenError::Unreachable(String::new())),
+            Plan::Direct | Plan::DirectThenRelay => match resolve(address) {
+                Ok(addr) => Link::open(addr, client, if plan == Plan::Direct { Attempt::Patient } else { Attempt::Quick }).map(|o| (o, addr)),
+                Err(e) => Err(OpenError::Unreachable(e)),
+            },
+        };
+        let mut bridge: Option<relay::Bridge> = None;
+        let (opened, addr) = match direct {
+            Ok(x) => x,
+            Err(OpenError::Unreachable(e)) if plan != Plan::Direct => {
+                if e.is_empty() {
+                    log::info!("viewer: no address for {name}; connecting through Beam Anywhere");
+                } else {
+                    log::info!("viewer: {name} isn't reachable directly ({e}); trying Beam Anywhere");
+                }
+                prompt.relaying(&name);
+                let b = relay::open(anywhere_host.as_deref().unwrap_or_default(), &name)?;
+                let opened = Link::open(b.addr, client, Attempt::Relay).map_err(|e| {
+                    log::info!("viewer: the session through Beam Anywhere didn't open: {e:?}");
+                    b.ended.lock().unwrap().take().unwrap_or_else(|| match e {
+                        OpenError::Unreachable(_) => relay::closed_message(None, &name, false),
+                        OpenError::Failed(m) => m,
+                    })
+                })?;
+                let addr = b.addr;
+                bridge = Some(b);
+                (opened, addr)
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let relayed = bridge.is_some();
+        let mut link = match opened {
             Opened::Ok(l) => l,
             Opened::Unknown => {
                 log::info!("viewer: {name} doesn't know this PC any more; pairing again");
                 store.forget(&name);
+                if relayed {
+                    return Err(format!("{name} no longer knows this PC. Pair again on the same network as {name}."));
+                }
                 continue;
             }
         };
@@ -374,9 +465,12 @@ pub fn connect(target: &Target, store: &ViewerStore, prompt: &dyn CodePrompt, pr
         let ok = link.pairing().ok_or("The computer closed the connection while signing in.")?;
         if ok.kind == PairingType::AuthFailed || ok.kind == PairingType::Unpaired {
             store.forget(&name);
-            if attempt == 0 {
+            if attempt == 0 && !relayed {
                 log::info!("viewer: sign-in refused ({:?}); pairing again", ok.error);
                 continue;
+            }
+            if relayed {
+                return Err(format!("{name} refused the sign-in. Pair again on the same network as {name}."));
             }
             return Err(ok.error.unwrap_or_else(|| "The computer refused the sign-in.".into()));
         }
@@ -387,7 +481,9 @@ pub fn connect(target: &Target, store: &ViewerStore, prompt: &dyn CodePrompt, pr
         if host_name != name {
             store.rename(&name, &host_name);
         }
-        store.touch(&host_name, &target.address, ok.host_platform.as_deref(), ok.anywhere_host.as_deref());
+        // The relay's loopback address is no place to come back to.
+        let reached_at = (!relayed && !address.is_empty()).then_some(address);
+        store.touch(&host_name, reached_at, ok.host_platform.as_deref(), ok.anywhere_host.as_deref());
         let controls = ok.phone_controls.clone().unwrap_or_default();
         let control_with = |modes: &[&str]| controls.iter().find(|c| modes.contains(&c.mode.as_deref().unwrap_or("tap"))).map(|c| c.id.clone());
         let info = HostInfo {
@@ -404,19 +500,28 @@ pub fn connect(target: &Target, store: &ViewerStore, prompt: &dyn CodePrompt, pr
             keyboard_control: control_with(&["keyboard"]),
             paired_now,
             anywhere_host: ok.anywhere_host.clone().filter(|h| !h.is_empty()),
+            relayed,
         };
+        let via = if relayed { "through Beam Anywhere".to_string() } else { format!("at {addr}") };
         log::info!(
-            "viewer: signed in to {} at {addr} ({}, {}; pointer {}, desktop input {})",
+            "viewer: signed in to {} {via} ({}, {}; pointer {}, desktop input {})",
             info.name, info.video_codec, info.audio_codec, info.supports_pointer, info.supports_desktop_input
         );
+        // A host registers with the relay only once a paired device that has Beam Anywhere asks
+        // (BEAM-154), so a computer paired only with viewers stays reachable too.
+        if info.anywhere_host.is_some() && crate::purchases::anywhere_running() {
+            link.send(&ControlMessage::new("anywhere_enable", Some(serde_json::json!({ "enabled": true }))).encode())?;
+            log::info!("viewer: asked {} to stay reachable through Beam Anywhere", info.name);
+        }
         link.send(&ControlMessage::new("quality_request", Some(serde_json::json!({ "preset": preset }))).encode())?;
-        return Ok((start(link, sink), info));
+        return Ok((start(link, sink, bridge), info));
     }
     Err("The computer refused the sign-in.".into())
 }
 
-/// Splits the link into a reader thread and a writer thread.
-fn start(link: Link, sink: Sink) -> Conn {
+/// Splits the link into a reader thread and a writer thread. `bridge`: the session runs through
+/// the relay (its ICE servers go to rtc2, its close reason to the window).
+fn start(link: Link, sink: Sink, bridge: Option<relay::Bridge>) -> Conn {
     let Link { s, d, sending, receiving } = link;
     let _ = s.set_read_timeout(None);
     let closed = Arc::new(AtomicBool::new(false));
@@ -454,6 +559,8 @@ fn start(link: Link, sink: Sink) -> Conn {
     {
         let mut rs = s.try_clone().expect("socket clone");
         let (closed, stats, rtc, tx) = (closed.clone(), stats.clone(), rtc.clone(), tx.clone());
+        let route = RtcRoute { relayed: bridge.is_some(), ice_servers: bridge.as_ref().and_then(|b| b.ice_servers.clone()) };
+        let relay_end = bridge.map(|b| b.ended);
         std::thread::Builder::new()
             .name("viewer-read".into())
             .spawn(move || {
@@ -474,7 +581,7 @@ fn start(link: Link, sink: Sink) -> Conn {
                     match p.kind {
                         PacketType::Control => {
                             if let Some(m) = ControlMessage::parse(&p.payload) {
-                                handle_control(&m, &sink, &tx, &rtc, &stats);
+                                handle_control(&m, &sink, &tx, &rtc, &stats, &route);
                             } else if let Some(m) = PairingMessage::parse(&p.payload) {
                                 if m.kind == PairingType::Unpaired {
                                     break "The computer removed this PC from its paired devices.".to_string();
@@ -510,6 +617,8 @@ fn start(link: Link, sink: Sink) -> Conn {
                         _ => {}
                     }
                 };
+                // The relay said why it closed (the computer left, the pass was revoked).
+                let reason = relay_end.as_ref().and_then(|e| e.lock().unwrap().take()).unwrap_or(reason);
                 if !closed.swap(true, Ordering::SeqCst) {
                     log::info!("viewer: {reason}");
                     if let Some(c) = rtc.lock().unwrap().take() {
@@ -523,7 +632,15 @@ fn start(link: Link, sink: Sink) -> Conn {
     Conn { out: tx, stream: s, closed, stats, rtc }
 }
 
-fn handle_control(m: &ControlMessage, sink: &Sink, tx: &Sender<Vec<u8>>, rtc: &Arc<Mutex<Option<rtc::Client>>>, stats: &Arc<Stats>) {
+/// How rtc2 is set up for this session.
+struct RtcRoute {
+    /// Through the relay: bind on the internet-facing interface, not the loopback one.
+    relayed: bool,
+    /// The relay's ICE servers (WebRTC JSON), set on the peer before it runs.
+    ice_servers: Option<String>,
+}
+
+fn handle_control(m: &ControlMessage, sink: &Sink, tx: &Sender<Vec<u8>>, rtc: &Arc<Mutex<Option<rtc::Client>>>, stats: &Arc<Stats>, route: &RtcRoute) {
     match m.kind.as_str() {
         "ping" => {
             let _ = tx.send(ControlMessage::pong().encode());
@@ -550,7 +667,7 @@ fn handle_control(m: &ControlMessage, sink: &Sink, tx: &Sender<Vec<u8>>, rtc: &A
                 // The peer ended: tell the host media must come back on TCP.
                 let _ = tx2.send(ControlMessage::transport_fallback().encode());
             });
-            match rtc::accept(&offer, sink.clone(), stats.clone(), on_end) {
+            match rtc::accept(&offer, route.relayed, route.ice_servers.as_deref(), sink.clone(), stats.clone(), on_end) {
                 Some((client, answer)) => {
                     let _ = tx.send(ControlMessage::transport_answer(&answer).encode());
                     *rtc.lock().unwrap() = Some(client);
@@ -745,8 +862,22 @@ mod rtc {
     }
 
     /// Answers `offer`: returns the client and its answer.
-    pub fn accept(offer: &TransportOffer, sink: Sink, stats: Arc<Stats>, on_end: Arc<dyn Fn() + Send + Sync>) -> Option<(Client, TransportOffer)> {
-        let ip = local_ip_toward(&offer.address)?;
+    ///
+    /// On the LAN the peer binds on the interface that reaches the host and offers its host
+    /// candidate. Through Beam Anywhere (`relayed`) it binds on the internet-facing interface,
+    /// gets the relay's ICE servers before it runs, and answers with the server-reflexive and
+    /// relay candidates it gathered within 2 s, so ICE can go direct through both routers or
+    /// fall back to TURN.
+    pub fn accept(offer: &TransportOffer, relayed: bool, ice_servers: Option<&str>, sink: Sink, stats: Arc<Stats>, on_end: Arc<dyn Fn() + Send + Sync>) -> Option<(Client, TransportOffer)> {
+        let ip = if relayed {
+            beacon_host_core::default_route_ip().map(|ip| ip.to_string()).or_else(|| local_ip_toward(&offer.address))
+        } else {
+            local_ip_toward(&offer.address)
+        }?;
+        let c_servers = match ice_servers.filter(|_| relayed) {
+            Some(json) => Some(CString::new(json).ok()?),
+            None => None,
+        };
         for port in 7982u16..=7992 {
             let shared = Arc::new(Shared {
                 peer: AtomicPtr::new(std::ptr::null_mut()),
@@ -764,6 +895,12 @@ mod rtc {
                 let p = phoros_peer_create(user, Some(on_event), Some(on_data), false, c_addr.as_ptr());
                 if p.is_null() {
                     return None;
+                }
+                if let Some(json) = c_servers.as_ref() {
+                    let status = phoros_peer_set_ice_servers(p, json.as_ptr());
+                    if status != 0 {
+                        log::warn!("viewer: rtc2 ICE servers not accepted ({status}), host candidate only");
+                    }
                 }
                 if phoros_peer_run_own_socket(p) != 0 {
                     shared.closed.store(true, Ordering::SeqCst);
@@ -792,6 +929,9 @@ mod rtc {
                     return None;
                 }
                 let local_info = CStr::from_ptr(ibuf.as_ptr() as *const _).to_string_lossy().into_owned();
+                if relayed {
+                    log::info!("viewer: rtc2 answered through Beam Anywhere from {address} with candidates {candidates:?}");
+                }
                 let answer = TransportOffer {
                     kind: "rtc2".into(),
                     address,

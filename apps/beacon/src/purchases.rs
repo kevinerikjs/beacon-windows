@@ -194,6 +194,17 @@ pub fn unlocked() -> bool {
     with(|s| unlocked_in(s, now()))
 }
 
+fn anywhere_in(s: &State, t: u64) -> bool {
+    let Some(a) = &s.answer else { return false };
+    t <= s.checked_at + OFFLINE_GRACE && a.get("anywhere").and_then(|w| w.get("endsAt")).and_then(|e| e.as_u64()).map(|e| e > t).unwrap_or(false)
+}
+
+/// A running Beam Anywhere on this PC (subscription or free months, own or linked): the viewer
+/// may connect through the relay (BEAM-155 phase 4).
+pub fn anywhere_running() -> bool {
+    with(|s| anywhere_in(s, now()))
+}
+
 fn holds_nothing_for_sure() -> bool {
     // A fresh answer that says so: no purchase to share, the server would answer 409.
     with(|s| s.answer.is_some() && !s.offline && now() < s.checked_at + 3600 && !unlocked_in(s, now()))
@@ -253,6 +264,84 @@ pub fn settings_json(name: &dyn Fn(&str, &str) -> Option<String>) -> Value {
         }
     }
     json!({ "unlocked": on, "status": status, "note": note, "links": rows })
+}
+
+// MARK: relay passes for the viewer
+
+/// A pass for `/v1/connect`, kept in memory only.
+#[derive(Clone)]
+struct Pass {
+    token: String,
+    expires_at: u64,
+}
+
+static PASS: Mutex<Option<Pass>> = Mutex::new(None);
+
+/// A pass is used until five minutes before it expires, then a new one is asked for.
+const PASS_MARGIN: u64 = 300;
+
+fn pass_usable(expires_at: u64, t: u64) -> bool {
+    expires_at > t + PASS_MARGIN
+}
+
+/// Why there is no pass.
+#[derive(Debug, PartialEq)]
+pub enum PassError {
+    /// The server says this PC holds no Beam Anywhere.
+    NotEntitled,
+    /// The server refused this PC's credentials, or answered with an error.
+    Refused,
+    /// No connection to the server.
+    Offline,
+}
+
+/// Reads a `/v1/pass` answer: the pass and its expiry when entitled.
+fn parse_pass(status: u32, v: &Value) -> Result<Pass, PassError> {
+    // 401: the server refused this PC's host key.
+    if status != 200 {
+        return Err(PassError::Refused);
+    }
+    if v.get("entitled").and_then(|e| e.as_bool()) != Some(true) {
+        return Err(PassError::NotEntitled);
+    }
+    let token = v.get("pass").and_then(|p| p.as_str()).filter(|p| !p.is_empty()).ok_or(PassError::Refused)?;
+    let expires_at = v.get("passExpiresAt").and_then(|e| e.as_f64()).map(|e| e as u64).ok_or(PassError::Refused)?;
+    Ok(Pass { token: token.to_string(), expires_at })
+}
+
+/// A relay pass for a viewer session, asked for as this PC (hostID + hostKey) with the viewer's
+/// device id, so a purchase linked to either counts. Cached until five minutes before it
+/// expires. Blocking. The token is never logged.
+pub fn relay_pass() -> Result<String, PassError> {
+    if let Some(p) = PASS.lock().unwrap().clone().filter(|p| pass_usable(p.expires_at, now())) {
+        return Ok(p.token);
+    }
+    let mut body = credentials();
+    body["deviceID"] = Value::String(crate::viewer::device_id());
+    body["transactions"] = json!([]);
+    let (status, v) = post("/v1/pass", &body).map_err(|e| {
+        log::info!("relay pass request failed: {e}");
+        PassError::Offline
+    })?;
+    match parse_pass(status, &v) {
+        Ok(p) => {
+            log::info!("relay pass for the viewer, good for {} min", p.expires_at.saturating_sub(now()) / 60);
+            let token = p.token.clone();
+            *PASS.lock().unwrap() = Some(p);
+            Ok(token)
+        }
+        Err(e) => {
+            log::info!("no relay pass: HTTP {status}, {e:?}");
+            Err(e)
+        }
+    }
+}
+
+/// The relay refused the pass (4401): the next session asks for a new one, and the
+/// entitlements are checked again.
+pub fn forget_pass() {
+    *PASS.lock().unwrap() = None;
+    refresh(Duration::ZERO);
 }
 
 // MARK: licence key, removing a link
@@ -379,4 +468,41 @@ pub fn signed_in_to_host(anywhere_host: Option<&str>) {
         std::thread::sleep(Duration::from_secs(5));
         check_now();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pass_is_renewed_five_minutes_before_it_expires() {
+        let t = 1_800_000_000;
+        assert!(pass_usable(t + 24 * 3600, t));
+        assert!(pass_usable(t + 301, t));
+        assert!(!pass_usable(t + 300, t));
+        assert!(!pass_usable(t + 60, t));
+        assert!(!pass_usable(t - 1, t));
+    }
+
+    #[test]
+    fn pass_answers() {
+        let ok = json!({"entitled": true, "kind": "subscription", "pass": "abc.def", "passExpiresAt": 1_800_086_400u64});
+        let p = parse_pass(200, &ok).unwrap();
+        assert_eq!((p.token.as_str(), p.expires_at), ("abc.def", 1_800_086_400));
+        assert_eq!(parse_pass(200, &json!({"entitled": false, "offer": null})).err(), Some(PassError::NotEntitled));
+        assert_eq!(parse_pass(200, &json!({"entitled": false, "offer": {"kind": "gift", "days": 90}})).err(), Some(PassError::NotEntitled));
+        assert_eq!(parse_pass(401, &json!({"error": "bad host key"})).err(), Some(PassError::Refused));
+        assert_eq!(parse_pass(500, &Value::Null).err(), Some(PassError::Refused));
+        assert_eq!(parse_pass(200, &json!({"entitled": true})).err(), Some(PassError::Refused));
+    }
+
+    #[test]
+    fn anywhere_counts_while_it_runs_and_the_cache_is_fresh() {
+        let t = 1_800_000_000;
+        let state = |answer: Value, checked_at: u64| State { loaded: true, answer: Some(answer), checked_at, offline: false, in_flight: false, last_attempt: None, linked: vec![] };
+        assert!(anywhere_in(&state(json!({"unlimited": true, "anywhere": {"kind": "subscription", "endsAt": t + 10}}), t), t));
+        assert!(!anywhere_in(&state(json!({"unlimited": true, "anywhere": {"kind": "subscription", "endsAt": t - 10}}), t), t));
+        assert!(!anywhere_in(&state(json!({"unlimited": true, "anywhere": null}), t), t));
+        assert!(!anywhere_in(&state(json!({"anywhere": {"endsAt": t + 90 * 86400}}), t - OFFLINE_GRACE - 1), t));
+    }
 }

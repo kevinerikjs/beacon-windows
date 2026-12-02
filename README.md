@@ -45,13 +45,15 @@ per `../BEACON-VIEWER.md`. Tray: "Connect to Another Computer…" (or `beacon.ex
 | Video | Media Foundation H.264 (HEVC when Windows' HEVC extension is installed), DXVA through a D3D11 device manager when the decoder takes it, else software; NV12 drawn by Direct3D 11 (flip swap chain, BT.709 shader), letterboxed, resizable, F11 borderless full screen |
 | Sound | WASAPI shared mode, PCM or AAC-LC (Media Foundation's AAC decoder), 40 to 200 ms jitter buffer, mute |
 | Input | while the window has focus: mouse hover/move/buttons with click counts/wheel in points, keys as `keyEvent` (a low-level keyboard hook takes Win, Alt+Tab, Ctrl+Esc). Ctrl+Alt+Shift releases input and opens the menu (quality, mute, full screen, disconnect); the title bar's menu has the same items. A host without `supportsDesktopInput` gets Beam's pointer, keystroke and specialKey messages |
+| Beam Anywhere | a paired computer that can't be reached directly (or has no address) goes through the relay when this PC has a running Beam Anywhere and the computer sent its `anywhereHost`: a pass from `POST /v1/pass` (this PC's hostID + hostKey and the viewer's device id, kept in memory until 5 minutes before it expires), `/v1/connect?host=` bridged to a loopback TCP connection so the encrypted session runs unchanged, rtc2 with the relay's ICE servers on the internet-facing interface. The window title says "Through Beam Anywhere". After any sign-in the viewer sends `anywhere_enable` when it has Beam Anywhere, so the computer registers with the relay (`viewer/relay.rs`) |
 | Free tier | 30 minutes a day plus a 3-day first-stream trial, counted in `viewer-usage.dat` (DPAPI); `viewer_entitlement::is_unlocked()` lifts it with Beam Unlimited or a running Beam Anywhere (see Purchases below); "Unlock" opens beamscreen.app/buy |
 
 Test hook (any build): `beacon.exe --view <host[:port]> [--code-file <path>] [--seconds N]
-[--result <json>] [--preset P] [--no-rtc]` runs a viewer of its own beside the running Beacon,
+[--result <json>] [--preset P] [--no-rtc] [--anywhere] [--name N]` runs a viewer of its own beside the running Beacon,
 pairs if needed (reading the code from the file once it is newer than the start), streams in a
 real window and writes frames (TCP and rtc2), keyframes, decoded, presents, audio chunks and
-frames played, rtc2 offered/connected/fell back, to the JSON. Log: `%APPDATA%\Beacon\viewer.log`.
+frames played, rtc2 offered/connected/fell back, to the JSON. `--anywhere` skips the
+address and goes through Beam Anywhere to the paired computer at that address (or `--name`). Log: `%APPDATA%\Beacon\viewer.log`.
 Test builds (`dev-harness`) also read `BEACON_VIEWER_FREE_SECS` (the daily limit) and
 `BEACON_VIEWER_NO_TRIAL`. `BEACON_VIEWER_SOFTWARE_DECODE` skips the GPU decoder.
 

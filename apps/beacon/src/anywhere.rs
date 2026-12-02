@@ -23,7 +23,7 @@ use tungstenite::client::IntoClientRequest;
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 
-type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
+pub(crate) type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 
 // LAUNCH (BEAM-154): back to https://anywhere.beamscreen.app once the custom domain is live.
 const DEFAULT_BASE: &str = "https://beam-anywhere.kevinerik-iin.workers.dev";
@@ -40,7 +40,7 @@ pub(crate) fn base() -> String {
     std::env::var("BEAM_ANYWHERE_URL").unwrap_or_else(|_| DEFAULT_BASE.into()).trim_end_matches('/').to_string()
 }
 
-fn ws_url(path: &str) -> String {
+pub(crate) fn ws_url(path: &str) -> String {
     let b = base();
     let b = b.strip_prefix("https://").map(|r| format!("wss://{r}")).or_else(|| b.strip_prefix("http://").map(|r| format!("ws://{r}"))).unwrap_or(b);
     format!("{b}{path}")
@@ -142,7 +142,7 @@ fn registration_loop() {
     log::info!("relay registration stopped");
 }
 
-fn set_read_timeout(ws: &Socket, t: Duration) {
+pub(crate) fn set_read_timeout(ws: &Socket, t: Duration) {
     let _ = match ws.get_ref() {
         MaybeTlsStream::Plain(s) => s.set_read_timeout(Some(t)),
         MaybeTlsStream::NativeTls(s) => s.get_ref().set_read_timeout(Some(t)),
@@ -150,7 +150,7 @@ fn set_read_timeout(ws: &Socket, t: Duration) {
     };
 }
 
-fn is_timeout(e: &tungstenite::Error) -> bool {
+pub(crate) fn is_timeout(e: &tungstenite::Error) -> bool {
     matches!(e, tungstenite::Error::Io(io) if matches!(io.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut))
 }
 
@@ -235,20 +235,35 @@ fn bridge(session: AnywhereSession) -> Result<(), String> {
     }
 
     let port = host.listening_port().ok_or("engine not listening")?;
-    let mut tcp = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).map_err(|e| e.to_string())?;
+    let tcp = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).map_err(|e| e.to_string())?;
     let _ = tcp.set_nodelay(true);
     let local = tcp.local_addr().map_err(|e| e.to_string())?;
     // Marked before any byte reaches the engine, so it knows from the first frame.
     host.mark_anywhere(local.port(), session.clone());
     log::info!("Beam Anywhere session {} joined (relay cap {} kbps)", session.session_id, session.relay_cap_kbps);
 
+    pump(ws, tcp, &|_| {});
+    log::info!("Beam Anywhere session {} ended", session.session_id);
+    Ok(())
+}
+
+/// Copies bytes between a relay WebSocket and a local TCP connection until either side ends,
+/// then closes both. Binary messages carry the stream (cut into at most 64 KiB), text messages
+/// are server control and are skipped. `on_close` hears the relay's close code before the TCP
+/// side is shut, so whoever reads that side can tell why it ended. Returns that code.
+pub(crate) fn pump(ws: Socket, tcp: TcpStream, on_close: &dyn Fn(u16)) -> Option<u16> {
     set_read_timeout(&ws, Duration::from_millis(20));
     let ws = Arc::new(Mutex::new(ws));
     let done = Arc::new(AtomicBool::new(false));
+    let mut tcp = tcp;
+    let mut code = None;
 
-    // Engine → relay.
+    // TCP to the relay.
     let (ws_w, done_w) = (ws.clone(), done.clone());
-    let mut tcp_r = tcp.try_clone().map_err(|e| e.to_string())?;
+    let Ok(mut tcp_r) = tcp.try_clone() else {
+        let _ = ws.lock().unwrap().close(None);
+        return None;
+    };
     let writer = thread::spawn(move || {
         let mut buf = vec![0u8; CHUNK];
         loop {
@@ -264,7 +279,7 @@ fn bridge(session: AnywhereSession) -> Result<(), String> {
         done_w.store(true, Ordering::SeqCst);
     });
 
-    // Relay → engine.
+    // The relay to TCP.
     while !done.load(Ordering::SeqCst) {
         let msg = ws.lock().unwrap().read();
         match msg {
@@ -273,7 +288,13 @@ fn bridge(session: AnywhereSession) -> Result<(), String> {
                     break;
                 }
             }
-            Ok(Message::Close(_)) => break,
+            Ok(Message::Close(frame)) => {
+                code = frame.map(|f| u16::from(f.code));
+                if let Some(c) = code {
+                    on_close(c);
+                }
+                break;
+            }
             Ok(_) => {}
             Err(e) if is_timeout(&e) => thread::sleep(Duration::from_millis(1)),
             Err(_) => break,
@@ -283,6 +304,5 @@ fn bridge(session: AnywhereSession) -> Result<(), String> {
     let _ = tcp.shutdown(std::net::Shutdown::Both);
     let _ = ws.lock().unwrap().close(None);
     let _ = writer.join();
-    log::info!("Beam Anywhere session {} ended", session.session_id);
-    Ok(())
+    code
 }

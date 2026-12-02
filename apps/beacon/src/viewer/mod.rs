@@ -2,6 +2,7 @@
 //! and controls another computer running Beacon, Mac or Windows.
 //!
 //! - `net`: the client side of the wire (pairing, sign-in, rtc2, v1 fallback).
+//! - `relay`: Beam Anywhere, for a paired computer that can't be reached directly.
 //! - `store`: computers this PC can view, with the viewer's own device id (DPAPI).
 //! - `decode`, `render`, `sound`: Media Foundation, Direct3D 11, WASAPI.
 //! - `window`: the stream window and input capture.
@@ -12,6 +13,7 @@
 
 pub mod decode;
 pub mod net;
+pub mod relay;
 pub mod render;
 pub mod sound;
 pub mod store;
@@ -244,6 +246,10 @@ impl CodePrompt for UiPrompt {
         post_and_open(json!({ "type": "status", "busy": true, "text": format!("Pairing with {host}…") }));
     }
 
+    fn relaying(&self, host: &str) {
+        post(json!({ "type": "status", "busy": true, "text": format!("Connecting to {host} through Beam Anywhere…") }));
+    }
+
     fn code(&self, host: &str, error: Option<&str>) -> Option<String> {
         let (tx, rx) = channel();
         with_ui(|u| u.code_tx = Some(tx));
@@ -362,15 +368,24 @@ fn arg(args: &[String], name: &str) -> Option<String> {
 }
 
 /// `beacon.exe --view <host[:port]> [--code-file <path>] [--seconds N] [--result <json>]
-/// [--preset P] [--name N] [--no-rtc]`: connects, pairs if needed (reading the code from the file),
-/// streams for N seconds in a real window, and writes what it measured. For unattended tests.
+/// [--preset P] [--name N] [--no-rtc] [--anywhere]`: connects, pairs if needed (reading the code
+/// from the file), streams for N seconds in a real window, and writes what it measured. For
+/// unattended tests. `--anywhere` skips the address and goes through Beam Anywhere (the computer
+/// named by `--name`, or the paired one at that address, must be paired already).
 pub fn run_test(args: &[String]) {
     let address = arg(args, "--view").unwrap_or_default();
     let seconds: u64 = arg(args, "--seconds").and_then(|s| s.parse().ok()).unwrap_or(15);
     let result_path = arg(args, "--result");
     let preset = arg(args, "--preset").unwrap_or_else(|| "auto".into());
     let code_file = arg(args, "--code-file").map(std::path::PathBuf::from).unwrap_or_else(|| crate::logging::data_dir().join("viewer-code.txt"));
-    let target = Target { address: address.clone(), name: arg(args, "--name") };
+    let mut target = Target { address: address.clone(), name: arg(args, "--name") };
+    if args.iter().any(|a| a == "--anywhere") {
+        // No address: the relay is the only way. Find the computer by its address first.
+        if target.name.is_none() {
+            target.name = store().find(None, &address).map(|(name, _)| name);
+        }
+        target.address = String::new();
+    }
     // --no-rtc: ignore the rtc2 offer, media stays on the TCP connection (v1).
     if args.iter().any(|a| a == "--no-rtc") {
         std::env::set_var("BEACON_VIEWER_NO_RTC", "1");
@@ -404,6 +419,7 @@ pub fn run_test(args: &[String]) {
                     "maximumVideoDimension": info.maximum_video_dimension,
                 });
                 out["pairedNow"] = json!(info.paired_now);
+                out["relayed"] = json!(info.relayed);
                 let (outcome, r) = window::run(session, conn, info, &preset, Some(window::TestRun { seconds }));
                 use std::sync::atomic::Ordering::Relaxed;
                 out["outcome"] = json!(match outcome {
