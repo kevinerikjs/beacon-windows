@@ -42,6 +42,8 @@ const TIMER_TICK: usize = 1;
 const TIMER_MOVE: usize = 2;
 const TIMER_HINT: usize = 3;
 const TIMER_MENU: usize = 4;
+/// The test hook closes an ended window after a few seconds (people close it themselves).
+const TIMER_ENDED: usize = 5;
 
 // Menu commands. System menu commands need the low four bits clear and stay under 0xF000.
 const ID_QUALITY: usize = 0x1000;
@@ -300,6 +302,8 @@ struct State {
     keys_sent: u64,
     hint: bool,
     sys_menu_ready: bool,
+    /// The connection ended with this reason: the window shows it on black until closed.
+    ended: Option<String>,
 }
 
 thread_local! {
@@ -338,7 +342,9 @@ fn view_only_note(name: &str) -> String {
 fn title(s: &State) -> String {
     let via = if s.info.relayed { " \u{00B7} Through Beam Anywhere" } else { "" };
     let base = format!("{} \u{00B7} Beacon{via}", s.info.name);
-    if s.info.input_needs_permission {
+    if s.ended.is_some() {
+        format!("{} \u{00B7} Beacon \u{00B7} Disconnected", s.info.name)
+    } else if s.info.input_needs_permission {
         // Shown for the whole session: input is still sent in case it's allowed meanwhile.
         format!("{base} \u{00B7} {}", view_only_note(&s.info.name))
     } else if !s.captured {
@@ -443,6 +449,7 @@ pub fn run(mut session: Session, conn: Conn, info: HostInfo, preset: &str, test:
         keys_sent: 0,
         hint: true,
         sys_menu_ready: false,
+        ended: None,
     };
     STATE.with(|s| *s.borrow_mut() = Some(state));
     shared.hwnd.store(hwnd.0 as isize, Ordering::SeqCst);
@@ -879,6 +886,25 @@ impl State {
         self.keys_sent += 1;
     }
 
+    /// The connection ended: the picture goes black with "Disconnected" and the reason, like
+    /// Beacon for Mac, and the keyboard and mouse are this PC's again. The window stays until
+    /// the person closes it (the test hook closes it after 6 s).
+    fn show_ended(&mut self, reason: String) {
+        if self.ended.is_some() {
+            return;
+        }
+        self.release_all();
+        self.captured = false;
+        self.ended = Some(reason);
+        set_title(self);
+        self.draw_cover();
+        unsafe {
+            if self.test.is_some() {
+                SetTimer(Some(self.hwnd), TIMER_ENDED, 6000, None);
+            }
+        }
+    }
+
     /// Closes the window from inside a handler that holds the state (WM_CLOSE comes later).
     fn close(&self) {
         unsafe {
@@ -886,8 +912,24 @@ impl State {
         }
     }
 
+    /// Draws the ended cover at the window's size, through the renderer (the flip swap chain
+    /// shows nothing GDI paints on the window itself).
+    fn draw_cover(&mut self) {
+        let Some(reason) = self.ended.clone() else { return };
+        let Some(r) = self.renderer.as_mut() else { return };
+        if let Some(p) = unsafe { ended_cover(self.hwnd, &reason) } {
+            if let Err(e) = r.set_picture(&p) {
+                log::warn!("viewer: the ended cover couldn't be drawn: {e}");
+            }
+        }
+        r.draw();
+    }
+
     fn draw_latest(&mut self) {
         let picture = self.shared.latest.lock().unwrap().take();
+        if self.ended.is_some() {
+            return; // frames still in the decoder don't replace the cover
+        }
         let Some(r) = self.renderer.as_mut() else { return };
         if let Some(p) = picture {
             if let Err(e) = r.set_picture(&p) {
@@ -899,6 +941,9 @@ impl State {
 
     /// Once a second: the free tier, quality feedback for Auto, keyframe requests, the test.
     fn tick(&mut self) {
+        if self.ended.is_some() {
+            return;
+        }
         let decoded = self.shared.decoded.load(Ordering::Relaxed);
         let streaming = decoded > self.last_decoded;
         let new_frames = decoded - self.last_decoded;
@@ -950,9 +995,9 @@ impl State {
             }
             Media::Ended(reason) => {
                 if self.outcome.is_none() {
-                    self.outcome = Some(Outcome::Ended(reason));
+                    self.outcome = Some(Outcome::Ended(reason.clone()));
                 }
-                self.close();
+                self.show_ended(reason);
             }
             _ => {}
         }
@@ -1025,6 +1070,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let _ = KillTimer(Some(hwnd), TIMER_MENU);
                     let _ = PostMessageW(Some(hwnd), WM_SHOW_MENU, WPARAM(0), LPARAM(0));
                 }
+                TIMER_ENDED => {
+                    let _ = KillTimer(Some(hwnd), TIMER_ENDED);
+                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
                 TIMER_HINT => {
                     let _ = KillTimer(Some(hwnd), TIMER_HINT);
                     with(|s| {
@@ -1041,7 +1090,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             with(|s| {
                 if let Some(r) = s.renderer.as_mut() {
                     r.resize(w, h);
-                    r.draw();
+                    if s.ended.is_none() {
+                        r.draw();
+                    }
+                }
+                if s.ended.is_some() {
+                    s.draw_cover();
                 }
             });
             LRESULT(0)
@@ -1092,7 +1146,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let down = matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN);
             with(|s| {
                 if !s.captured {
-                    if down {
+                    if down && s.ended.is_none() {
                         // Taking the keyboard and mouse back; this click stays here.
                         s.captured = true;
                         set_title(s);
@@ -1144,4 +1198,95 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+/// The ended cover at the window's client size, as a picture for the renderer: black,
+/// "Disconnected" in white semibold 22 pt, the reason under it in white at 75% 15 pt, centred
+/// as one block (Beacon for Mac's endedText). Drawn with GDI into memory, then turned into
+/// BT.709 limited-range NV12 in grey levels (no chroma).
+unsafe fn ended_cover(hwnd: HWND, reason: &str) -> Option<Picture> {
+    let mut client = RECT::default();
+    let _ = GetClientRect(hwnd, &mut client);
+    let (w, h) = (((client.right - client.left).max(2) as u32 + 1) & !1, ((client.bottom - client.top).max(2) as u32 + 1) & !1);
+    let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as i32;
+    let dc = CreateCompatibleDC(None);
+    if dc.is_invalid() {
+        return None;
+    }
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w as i32,
+            biHeight: -(h as i32), // top-down
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+    let Ok(bitmap) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
+        let _ = DeleteDC(dc);
+        return None;
+    };
+    let old = SelectObject(dc, bitmap.into());
+    let rc = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
+    paint_cover(dc, rc, dpi, reason);
+    let _ = GdiFlush();
+    // Grey level (the mean of the ClearType channels), to limited range: 0 is 16, 255 is 235.
+    let px = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
+    let (wu, hu) = (w as usize, h as usize);
+    let mut data = vec![128u8; wu * hu + wu * hu / 2];
+    for (p, x) in px.as_chunks::<4>().0.iter().zip(data.iter_mut()) {
+        let grey = (p[0] as u32 + p[1] as u32 + p[2] as u32) / 3;
+        *x = 16 + (grey * 219 / 255) as u8;
+    }
+    SelectObject(dc, old);
+    let _ = DeleteObject(bitmap.into());
+    let _ = DeleteDC(dc);
+    Some(Picture { data, pitch: wu, width: w, height: h, visible_width: w, visible_height: h })
+}
+
+/// Paints the cover's two lines into `rc` of `hdc`.
+unsafe fn paint_cover(hdc: HDC, rc: RECT, dpi: i32, reason: &str) {
+    FillRect(hdc, &rc, HBRUSH(GetStockObject(BLACK_BRUSH).0));
+    // ClearType with natural widths spaces letters evenly (grey antialiasing rounds each
+    // advance to whole pixels); its coloured fringes are averaged back to grey above.
+    let font = |pt: i32, weight: i32| CreateFontW(-(pt * dpi / 72), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, FONT_QUALITY(CLEARTYPE_NATURAL_QUALITY as u8), 0, w!("Segoe UI"));
+    let (title_font, reason_font) = (font(22, 600), font(15, 400));
+    let margin = 24 * dpi / 96;
+    let width = (rc.right - rc.left - 2 * margin).min(560 * dpi / 96).max(1);
+    let left = rc.left + (rc.right - rc.left - width) / 2;
+    let gap = 8 * dpi / 96;
+    let mut title: Vec<u16> = "Disconnected".encode_utf16().collect();
+    let mut body: Vec<u16> = reason.encode_utf16().collect();
+    let flags = DT_CENTER | DT_WORDBREAK | DT_NOPREFIX;
+    // Measure both lines, then centre them together.
+    let measure = |f: HFONT, text: &mut Vec<u16>| {
+        let old = SelectObject(hdc, f.into());
+        let mut r = RECT { left, top: 0, right: left + width, bottom: 0 };
+        DrawTextW(hdc, text, &mut r, flags | DT_CALCRECT);
+        SelectObject(hdc, old);
+        r.bottom - r.top
+    };
+    let th = measure(title_font, &mut title);
+    let bh = if body.is_empty() { 0 } else { measure(reason_font, &mut body) };
+    let total = th + if bh > 0 { gap + bh } else { 0 };
+    let top = rc.top + (rc.bottom - rc.top - total) / 2;
+    SetBkMode(hdc, TRANSPARENT);
+    let draw = |f: HFONT, color: u32, text: &mut Vec<u16>, y: i32, h: i32| {
+        let old = SelectObject(hdc, f.into());
+        SetTextColor(hdc, windows::Win32::Foundation::COLORREF(color));
+        let mut r = RECT { left, top: y, right: left + width, bottom: y + h };
+        DrawTextW(hdc, text, &mut r, flags);
+        SelectObject(hdc, old);
+    };
+    // White, and white at 75% on black (#BFBFBF).
+    draw(title_font, 0x00FF_FFFF, &mut title, top, th);
+    if bh > 0 {
+        draw(reason_font, 0x00BF_BFBF, &mut body, top + th + gap, bh);
+    }
+    let _ = DeleteObject(title_font.into());
+    let _ = DeleteObject(reason_font.into());
 }
