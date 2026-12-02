@@ -312,12 +312,14 @@ impl Host {
         let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let anywhere = if peer.ip().is_loopback() { self.anywhere_ports.lock().unwrap().remove(&peer.port()) } else { None };
         let mut decoder = FrameDecoder::new();
         let mut buf = vec![0u8; 64 * 1024];
 
         // First frame: secure_hello. Beacon for Windows accepts encrypted connections only.
         let Some(first) = read_frame(&mut stream, &mut decoder, &mut buf) else { return };
+        // The Beam Anywhere bridge marks its loopback port before it forwards a byte, so the
+        // mark is there by the time the first frame is.
+        let anywhere = if peer.ip().is_loopback() { self.anywhere_ports.lock().unwrap().remove(&peer.port()) } else { None };
         let hello = match HandshakeMessage::parse(&first) {
             Some(h) if h.kind == HandshakeType::Hello => h,
             _ => {
