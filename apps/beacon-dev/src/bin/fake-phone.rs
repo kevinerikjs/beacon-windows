@@ -228,7 +228,8 @@ fn main() {
     assert_eq!(link.pairing().kind, PairingType::Challenge);
     println!("challenge received; waiting 3 s so the code window can be seen");
     std::thread::sleep(Duration::from_secs(3));
-    let out = std::process::Command::new("sh").arg("-c").arg(&code_cmd).output().expect("code command");
+    let (shell, flag) = if cfg!(windows) { ("cmd", "/C") } else { ("sh", "-c") };
+    let out = std::process::Command::new(shell).arg(flag).arg(&code_cmd).output().expect("code command");
     let code: String = String::from_utf8_lossy(&out.stdout).chars().filter(|c| c.is_ascii_digit()).collect();
     println!("code from host: {code}");
     let mut verify = PairingMessage::new(PairingType::CodeVerify);
@@ -430,6 +431,17 @@ fn main() {
         let t = Instant::now();
         while t.elapsed() < Duration::from_millis(800) { if link.packet().is_none() { break } }
         println!("session test done");
+    }
+
+    // FAKE_LONE_MODIFIER: Beam's lone modifier press (BEAM-151), an empty keystroke with the
+    // modifier mask, here ⌃ (0x1000), which Beacon for Windows plays as the Windows key.
+    if std::env::var_os("FAKE_LONE_MODIFIER").is_some() {
+        let mask: u64 = std::env::var("FAKE_LONE_MODIFIER").ok().and_then(|v| v.parse().ok()).unwrap_or(0x1000);
+        let lone = serde_json::json!({ "key": "play_pause", "controlID": "win.6", "keystroke": "", "keystrokeModifiers": mask });
+        link.send(&ControlMessage::new("media_key", Some(lone)).encode());
+        std::thread::sleep(Duration::from_millis(1500));
+        println!("sent a lone modifier press, mask {mask:#x}");
+        return;
     }
 
     // Like Beam: a click carries the ID of the click-mode button that is on, a live
