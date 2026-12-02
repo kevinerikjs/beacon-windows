@@ -341,6 +341,19 @@ impl Host {
         }
     }
 
+    /// Sends the cached parameter sets to one client, but only when they are for the codec the
+    /// shared encoder uses now. Sets from an earlier session's codec (HEVC, then an H.264-only
+    /// client) would make that client decode against the wrong ones. When the codec changes the
+    /// encoder restarts and broadcasts fresh sets anyway.
+    fn replay_parameter_sets(&self, tx: &SyncSender<Outbound>) {
+        let cached = self.last_parameter_sets.lock().unwrap().clone();
+        if let Some((codec, ps)) = cached {
+            if codec == self.shared_video_codec() {
+                let _ = tx.try_send(Outbound::Frame(packet::parameter_sets_packet(codec, &ps).encode()));
+            }
+        }
+    }
+
     /// The codec to encode: HEVC only when every signed-in client negotiated it (frames
     /// decode against the latest parameter sets, so an HEVC client takes H.264 too).
     pub fn shared_video_codec(&self) -> VideoCodec {
@@ -511,6 +524,11 @@ impl Host {
             }
         }
         let was_signed_in = removed.map_or(false, |c| c.signed_in);
+        // The last signed-in session ended: the next one may use another codec, so forget the
+        // old sets. (A pairing connection closing doesn't count.)
+        if was_signed_in && !self.clients.lock().unwrap().values().any(|c| c.signed_in) {
+            *self.last_parameter_sets.lock().unwrap() = None;
+        }
         let _ = tx.try_send(Outbound::Close);
         // Let the writer send what is queued first (an auth_failed or pair_failed with its
         // reason), up to half a second, then close.
@@ -587,9 +605,7 @@ impl Host {
                             c.audio_codec = session.audio_codec;
                             c.device_id = Some(session.device_id.clone());
                         }
-                        if let Some((codec, ps)) = self.last_parameter_sets.lock().unwrap().clone() {
-                            let _ = tx.try_send(Outbound::Frame(packet::parameter_sets_packet(codec, &ps).encode()));
-                        }
+                        self.replay_parameter_sets(tx);
                         let info = SessionInfo {
                             device_id: session.device_id,
                             device_name: device_name.clone(),
@@ -664,11 +680,10 @@ impl Host {
             }
             "video_resume" => {
                 let resumed = self.clients.lock().unwrap().get_mut(&id).map(|c| std::mem::replace(&mut c.video_paused, false)).unwrap_or(false);
-                if resumed {
-                    if let Some((codec, ps)) = self.last_parameter_sets.lock().unwrap().clone() {
-                        let _ = tx.try_send(Outbound::Frame(packet::parameter_sets_packet(codec, &ps).encode()));
-                    }
-                }
+                // Always restated, paused or not: a viewer also sends video_resume when it has
+                // frames but no parameter sets, or a broken picture, to get a fresh start.
+                let _ = resumed;
+                self.replay_parameter_sets(tx);
                 self.delegate.keyframe_needed();
             }
             "audio_enable_request" => {
@@ -753,7 +768,8 @@ impl Host {
                     // Not on this thread: it is phoros-core's socket thread, and the data
                     // channels open on it while the send waits for them.
                     let r = host.clients.lock().unwrap().get(&id).and_then(|c| c.rtc.clone());
-                    let ps = host.last_parameter_sets.lock().unwrap().clone();
+                    let want = host.shared_video_codec();
+                    let ps = host.last_parameter_sets.lock().unwrap().clone().filter(|(codec, _)| *codec == want);
                     let delegate = host.delegate.clone();
                     let _ = thread::Builder::new().name("beacon-rtc-ready".into()).spawn(move || {
                         if let (Some(r), Some((codec, ps))) = (r, ps) {
@@ -826,9 +842,7 @@ impl Host {
                 r.sent.load(Ordering::Relaxed), r.send_failures.load(Ordering::Relaxed), r.acks.load(Ordering::Relaxed)
             );
             let _ = tx.try_send(Outbound::Frame(Packet::new(PacketType::Control, 0, ControlMessage::transport_fallback().encode()).encode()));
-            if let Some((codec, ps)) = self.last_parameter_sets.lock().unwrap().clone() {
-                let _ = tx.try_send(Outbound::Frame(packet::parameter_sets_packet(codec, &ps).encode()));
-            }
+            self.replay_parameter_sets(tx);
             self.delegate.keyframe_needed();
         }
     }

@@ -198,11 +198,32 @@ fn pair_then_sign_in_and_stream() {
 #[test]
 fn a_client_that_joins_late_gets_the_last_parameter_sets() {
     let (host, rec, addr) = start();
-    host.broadcast_parameter_sets(VideoCodec::Hevc, &[0, 0, 0, 1, 0x40]);
+    host.broadcast_parameter_sets(VideoCodec::H264, &[0, 0, 0, 1, 0x67]);
     let secret = pair(addr, &rec, "late");
     let mut phone = sign_in(addr, "late", secret);
     let ps = phone.next_packet();
-    assert_eq!((ps.kind, ps.flags, ps.payload), (PacketType::ParameterSets, 1, vec![0, 0, 0, 1, 0x40]));
+    assert_eq!((ps.kind, ps.flags, ps.payload), (PacketType::ParameterSets, 0, vec![0, 0, 0, 1, 0x67]));
+}
+
+#[test]
+fn parameter_sets_of_another_codec_are_not_replayed() {
+    // An HEVC session left its sets behind. An H.264 client must not get them: the encoder
+    // restarts for H.264 and broadcasts its own. (Vultr A16 test, 2026-12-02.)
+    let (host, rec, addr) = start();
+    host.broadcast_parameter_sets(VideoCodec::Hevc, &[0, 0, 0, 1, 0x40]);
+    let secret = pair(addr, &rec, "h264-only");
+    let mut phone = sign_in(addr, "h264-only", secret);
+    phone.send(&ControlMessage::ping().encode());
+    let next = phone.next_packet();
+    assert_ne!(next.kind, PacketType::ParameterSets, "stale HEVC sets were replayed");
+    assert_eq!(ControlMessage::parse(&next.payload).unwrap().kind, "pong");
+    // video_resume restates the current codec's sets, paused or not.
+    host.broadcast_parameter_sets(VideoCodec::H264, &[0, 0, 0, 1, 0x67]);
+    let ps = phone.next_packet();
+    assert_eq!((ps.kind, ps.flags), (PacketType::ParameterSets, 0));
+    phone.send(&ControlMessage::new("video_resume", None).encode());
+    let again = phone.next_packet();
+    assert_eq!((again.kind, again.payload), (PacketType::ParameterSets, vec![0, 0, 0, 1, 0x67]));
 }
 
 #[test]
