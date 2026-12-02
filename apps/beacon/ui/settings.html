@@ -78,8 +78,6 @@
   .steps .s { display: flex; gap: 8px; align-items: baseline; }
   .steps .n { width: 24px; text-align: right; font-size: 11px; color: var(--secondary); font-variant-numeric: tabular-nums; }
   .device-icon { color: var(--accent); width: 18px; height: 18px; }
-  .lock-label { display: inline-flex; gap: 4px; align-items: center; font-size: 11px; color: var(--secondary); }
-  .lock-label .icon { width: 11px; height: 11px; }
 </style>
 </head>
 <body>
@@ -344,7 +342,7 @@ function controlsTab() {
       ${row("Controller Type", select("padType", [["xbox360", "Xbox 360"], ["ds4", "DualShock 4"]], S.controllerType))}`)}
       <div class="caption" style="margin:4px 0 0 2px">${S.driverInstalled
         ? "Games on this PC see the controller paired to the iPhone. Changes apply to the next connection."
-        : "Needs the free ViGEmBus driver, which makes the virtual controller games see. Install it from General, Requirements."}</div></div>
+        : "Needs the free ViGEmBus driver, which creates the controller that games see. Install it from General, Requirements."}</div></div>
     ${group("Buttons", layout.buttons.map((b, i) => (i ? div : "") + buttonRow(layout, b, i)).join(""))}
     <button class="btn wide" id="addBtn"${layout.builtIn || layout.buttons.length >= 8 ? " disabled" : ""}>${icon("plus")}Add button</button>
     ${group("Macro library", `${macros}${div}<button class="plain row" id="newMacro" style="width:100%;color:var(--accent)">${icon("plus")}New macro…</button>`)}
@@ -639,7 +637,7 @@ function display() {
       <div class="note">${p.id === "auto"
         ? "Auto sets the resolution and frame rate from the connection quality the phone reports."
         : native
-          ? `Up to display native resolution · ${p.fps} fps · ${p.mbps.toFixed(1)} Mbps`
+          ? `Up to the display's native resolution · ${p.fps} fps · ${p.mbps.toFixed(1)} Mbps`
           : `${p.width}×${presetHeight(p.id)} · ${p.fps} fps · ${p.mbps.toFixed(1)} Mbps`}</div>
       ${native || p.width > 1920 ? `<div class="note warning">${icon("triangle-alert")}<span>Higher resolution uses more bandwidth and processing, which may increase latency. Auto stays at 1080p max.</span></div>` : ""}`)}
   </div>`;
@@ -683,7 +681,7 @@ function devices() {
     : `<div class="list" style="max-height:330px">${S.devices.map((d) => `<div class="item${d.id === selectedDevice ? " selected" : ""}" data-dev="${esc(d.id)}">
         <span class="device-icon">${icon("smartphone")}</span>
         <span style="flex:1;min-width:0"><div class="callout">${esc(d.name)}</div><div class="caption">${d.connected ? "Connected now" : d.lastSeen ? `Last seen: ${relative(d.lastSeen)}` : "Paired"}</div></span>
-        <span class="lock-label" title="This device's connection to Beacon is encrypted.">${icon("lock")}Encrypted</span></div>`).join("")}</div>
+        </div>`).join("")}</div>
       <div style="display:flex;justify-content:flex-end"><button class="btn" id="unpair"${selectedDevice ? "" : " disabled"}>Unpair Selected</button></div>`;
   const remote = S.tailscale.length ? `<div class="divider full" style="margin:4px 0"></div>
     <div style="display:flex;flex-direction:column;gap:6px">
@@ -693,7 +691,7 @@ function devices() {
       <div class="caption">Paired iPhones get this automatically and use it when they're away from your network. Both devices must be signed in to the same Tailscale account.</div>
     </div>` : "";
   return `<div class="stack" style="gap:12px">${list}
-    <div class="caption">Beacon for Windows only accepts encrypted connections, which Beam 3.6 and later make. Nobody else on your network can see the stream or the keys you type.</div>
+    <div class="caption">Every connection is encrypted. Nobody else on your network can see the stream or the keys you type.</div>
     ${remote}</div>`;
 }
 
