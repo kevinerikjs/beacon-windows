@@ -5,13 +5,19 @@
 //! Pairs (the code comes from running <code-command>, e.g. `ssh beaconwin type …`), signs in
 //! on a new connection, asks for <preset>, counts video for 3 s, then sends a tap at the
 //! bottom-left corner (the Start button) and types into whatever has focus.
+//!
+//! It accepts an rtc2 `transport_offer` like Beam: a client peer from phoros-core, the offer's
+//! candidates added, frames acknowledged on the realtime lane. `FAKE_ICE_FILE` names a file with
+//! the relay's `ready` message (or just its `iceServers` list) for a Beam Anywhere session;
+//! `PHOROS_ICE_POLICY=relay` then forces the TURN path. `FAKE_NO_RTC=1` ignores the offer.
 
 use beacon_host_core::phoros_wire::framing::{self, FrameDecoder};
-use beacon_host_core::phoros_wire::message::{ControlMessage, PairingMessage, PairingType};
+use beacon_host_core::phoros_wire::message::{ControlMessage, PairingMessage, PairingType, TransportOffer};
 use beacon_host_core::phoros_wire::packet::{Packet, PacketType};
 use beacon_host_core::phoros_wire::secure::{Client, HandshakeMessage, Keys};
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 struct Link {
@@ -67,6 +73,145 @@ fn read(s: &mut TcpStream, d: &mut FrameDecoder) -> Option<Vec<u8>> {
             Ok(n) => d.push(&buf[..n]),
         }
     }
+}
+
+/// The rtc2 client side, on phoros-core (what Beam's `PhorosPeerTransport` does).
+mod rtc_client {
+    use phoros_core::peer::*;
+    use std::ffi::{c_void, CStr, CString};
+    use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+    use std::time::Duration;
+
+    #[derive(Default)]
+    pub struct Shared {
+        peer: AtomicPtr<PhorosPeer>,
+        pub frames: AtomicU64,
+        pub keyframes: AtomicU64,
+        pub parameter_sets: AtomicU64,
+        pub audio: AtomicU64,
+        pub bytes: AtomicU64,
+    }
+
+    pub struct Client {
+        pub shared: &'static Shared,
+        peer: *mut PhorosPeer,
+    }
+
+    unsafe extern "C" fn on_event(_user: *mut c_void, kind: u32, value: i64) {
+        match kind {
+            PHOROS_PEER_EVENT_CONNECTED => println!("rtc2: connected"),
+            PHOROS_PEER_EVENT_DISCONNECTED => println!("rtc2: disconnected"),
+            PHOROS_PEER_EVENT_GATHERED => println!("rtc2: gathered {value} local candidates"),
+            _ => {}
+        }
+    }
+
+    unsafe extern "C" fn on_data(user: *mut c_void, channel: u32, bytes: *const u8, len: usize) {
+        let s = &*(user as *const Shared);
+        if bytes.is_null() || len == 0 {
+            return;
+        }
+        let msg = std::slice::from_raw_parts(bytes, len);
+        if channel == PHOROS_CHANNEL_VIDEO {
+            // 8 bytes RTP time, 1 byte keyframe, 1 byte contiguous, Annex B.
+            let n = s.frames.fetch_add(1, Ordering::Relaxed) as u32 + 1;
+            s.bytes.fetch_add(len as u64, Ordering::Relaxed);
+            if len > 8 && msg[8] == 1 {
+                s.keyframes.fetch_add(1, Ordering::Relaxed);
+            }
+            // The host falls back to TCP when frames go unacknowledged for 700 ms.
+            let ack = [6u8, (n >> 24) as u8, (n >> 16) as u8, (n >> 8) as u8, n as u8];
+            let p = s.peer.load(Ordering::SeqCst);
+            if !p.is_null() {
+                phoros_peer_send(p, PHOROS_CHANNEL_REALTIME, ack.as_ptr(), ack.len());
+            }
+            return;
+        }
+        match msg[0] {
+            2 => drop(s.parameter_sets.fetch_add(1, Ordering::Relaxed)),
+            5 => drop(s.audio.fetch_add(1, Ordering::Relaxed)),
+            _ => {}
+        }
+    }
+
+    /// The interface that carries internet traffic.
+    pub fn route_ip() -> String {
+        let s = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        s.connect("1.1.1.1:53").unwrap();
+        s.local_addr().unwrap().ip().to_string()
+    }
+
+    /// Answers `offer`; returns the client and its answer.
+    pub fn accept(offer: &super::TransportOffer, ice_servers: Option<String>) -> Option<(Client, super::TransportOffer)> {
+        let shared: &'static Shared = Box::leak(Box::default());
+        let address = format!("{}:7982", route_ip());
+        let c_addr = CString::new(address.clone()).ok()?;
+        unsafe {
+            let p = phoros_peer_create(shared as *const Shared as *mut c_void, Some(on_event), Some(on_data), false, c_addr.as_ptr());
+            if p.is_null() {
+                return None;
+            }
+            shared.peer.store(p, Ordering::SeqCst);
+            if let Some(json) = ice_servers {
+                let json = CString::new(json).ok()?;
+                println!("rtc2: ICE servers set: {}", phoros_peer_set_ice_servers(p, json.as_ptr()));
+            }
+            if phoros_peer_run_own_socket(p) != 0 {
+                println!("rtc2: socket on {address} failed");
+                return None;
+            }
+            let (info, remote) = (CString::new(offer.info.clone()).ok()?, CString::new(offer.address.clone()).ok()?);
+            if phoros_peer_set_remote(p, info.as_ptr(), remote.as_ptr(), 0) != 0 {
+                println!("rtc2: offer not accepted");
+                return None;
+            }
+            if let Some(list) = offer.candidates.as_ref() {
+                let text = CString::new(list.join("\n")).ok()?;
+                let mut added = 0u32;
+                phoros_peer_add_remote_candidates(p, text.as_ptr(), 0, &mut added);
+                println!("rtc2: added {added} of the offer's candidates");
+            }
+            phoros_peer_wait_gathered(p, 2000);
+            let mut buf = vec![0u8; 4096];
+            let n = phoros_peer_local_candidates(p, buf.as_mut_ptr() as *mut _, buf.len());
+            let candidates: Vec<String> = if n > 0 { String::from_utf8_lossy(&buf[..n as usize]).lines().map(str::to_string).collect() } else { vec![] };
+            let mut ibuf = vec![0u8; 512];
+            phoros_peer_local_info(p, ibuf.as_mut_ptr() as *mut _, ibuf.len());
+            let local_info = CStr::from_ptr(ibuf.as_ptr() as *const _).to_string_lossy().into_owned();
+            let answer = super::TransportOffer { kind: "rtc2".into(), address, info: local_info, host_micros: None, candidates: Some(candidates) };
+            Some((Client { shared, peer: p }, answer))
+        }
+    }
+
+    impl Client {
+        /// (local type, remote type, relayed bytes) of the selected pair.
+        pub fn path(&self) -> (&'static str, &'static str, u64) {
+            let mut s = PhorosIceStats::default();
+            unsafe { phoros_peer_ice_stats(self.peer, &mut s) };
+            let name = |t| match t {
+                PHOROS_CANDIDATE_HOST => "host",
+                PHOROS_CANDIDATE_SRFLX => "srflx",
+                PHOROS_CANDIDATE_PRFLX => "prflx",
+                PHOROS_CANDIDATE_RELAY => "relay",
+                _ => "none",
+            };
+            (name(s.local_type), name(s.remote_type), s.relayed_bytes)
+        }
+
+        pub fn close(self) {
+            self.shared.peer.store(std::ptr::null_mut(), Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(20));
+            unsafe { phoros_peer_destroy(self.peer) };
+        }
+    }
+}
+
+/// The relay's ICE servers from `FAKE_ICE_FILE` (its `ready` message, or the list itself).
+fn ice_servers_from_file() -> Option<String> {
+    let path = std::env::var("FAKE_ICE_FILE").ok()?;
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    let list = if v.is_array() { v } else { v.get("iceServers")?.clone() };
+    Some(list.to_string())
 }
 
 fn main() {
@@ -132,6 +277,11 @@ fn main() {
     link.send(&ControlMessage::new("quality_request", Some(serde_json::json!({ "preset": preset }))).encode());
 
     let (mut frames, mut keyframes, mut ps, mut audio) = (0, 0, 0, 0);
+    let mut rtc: Option<rtc_client::Client> = None;
+    let mut next_report = Instant::now() + Duration::from_secs(5);
+    // Like Beam: something on TCP now and then, or the host ends the session after 30 s of
+    // silence (media and acks are on rtc2).
+    let mut next_ping = Instant::now() + Duration::from_secs(5);
     let start = Instant::now();
     let seconds: u64 = std::env::var("FAKE_SECONDS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
     let (mut next_probe, mut next_press, mut probe_id, mut press_id) = (Instant::now(), Instant::now(), 0u32, 0u32);
@@ -147,7 +297,37 @@ fn main() {
             link.send(&ControlMessage::new("media_key", Some(serde_json::json!({ "key": "play_pause", "controlID": format!("harness.press.{press_id}") }))).encode());
             next_press += Duration::from_millis(700);
         }
+        if Instant::now() >= next_ping {
+            link.send(&ControlMessage::ping().encode());
+            next_ping += Duration::from_secs(5);
+        }
+        if let Some(r) = rtc.as_ref().filter(|_| Instant::now() >= next_report) {
+            let (local, remote, relayed) = r.path();
+            let s = r.shared;
+            println!(
+                "{:>3} s: rtc2 path {local} -> {remote}, {} frames ({} keyframes, {} KB) on rtc2, {} audio chunks; {frames} frames on TCP; client relayed {relayed} bytes",
+                start.elapsed().as_secs(), s.frames.load(Ordering::Relaxed), s.keyframes.load(Ordering::Relaxed), s.bytes.load(Ordering::Relaxed) / 1024, s.audio.load(Ordering::Relaxed)
+            );
+            next_report += Duration::from_secs(10);
+        }
         match link.packet() {
+            Some(p) if p.kind == PacketType::Control => {
+                if let Some(m) = ControlMessage::parse(&p.payload) {
+                    match m.kind.as_str() {
+                        "transport_offer" if std::env::var_os("FAKE_NO_RTC").is_none() && rtc.is_none() => {
+                            let Some(offer) = TransportOffer::from_message(&m).filter(|o| o.kind == "rtc2") else { continue };
+                            println!("rtc2 offer: address {}, candidates {:?}", offer.address, offer.candidates);
+                            if let Some((client, answer)) = rtc_client::accept(&offer, ice_servers_from_file()) {
+                                println!("rtc2 answer: address {}, candidates {:?}", answer.address, answer.candidates);
+                                link.send(&ControlMessage::transport_answer(&answer).encode());
+                                rtc = Some(client);
+                            }
+                        }
+                        "transport_fallback" => println!("host fell back to TCP at {} s", start.elapsed().as_secs()),
+                        _ => {}
+                    }
+                }
+            }
             Some(p) => match p.kind {
                 PacketType::ParameterSets => ps += 1,
                 PacketType::VideoKeyframe | PacketType::Video => {
@@ -165,6 +345,15 @@ fn main() {
         }
     }
     println!("in {seconds} s: {ps} parameter sets, {frames} frames ({keyframes} keyframes), {audio} audio chunks");
+    if let Some(r) = rtc.take() {
+        let (local, remote, relayed) = r.path();
+        let s = r.shared;
+        println!(
+            "rtc2 in {seconds} s: path {local} -> {remote}, {} parameter sets, {} frames ({} keyframes, {} KB), {} audio chunks; client relayed {relayed} bytes",
+            s.parameter_sets.load(Ordering::Relaxed), s.frames.load(Ordering::Relaxed), s.keyframes.load(Ordering::Relaxed), s.bytes.load(Ordering::Relaxed) / 1024, s.audio.load(Ordering::Relaxed)
+        );
+        r.close();
+    }
 
     if std::env::var_os("FAKE_WINDOWS").is_some() {
         link.send(&ControlMessage::new("window_list_request", None).encode());

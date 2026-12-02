@@ -12,6 +12,8 @@ openh264 = "0.9"
 serde_json = "1"
 log = "0.4"
 hex = "0.4"
+# fake-phone's rtc2 client peer.
+phoros-core = { path = "../../../phoros/Core/phoros-core" }
 
 [target.'cfg(windows)'.dependencies]
 phoros-core = { path = "../../../phoros/Core/phoros-core", features = ["rust-crypto"] }
