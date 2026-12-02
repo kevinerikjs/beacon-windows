@@ -105,6 +105,11 @@ pub struct PairingMessage {
     /// `hover` and button `middle` (1.8.0, BEAM-155).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_desktop_input: Option<bool>,
+    /// pair_success and auth_success: the host would replay input but its operating system
+    /// hasn't allowed it yet (macOS Accessibility), so input is dropped until it does. The
+    /// client shows the stream as view only (1.8.0, BEAM-157). Beacon for Windows never sets it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_needs_permission: Option<bool>,
 }
 
 impl PairingMessage {
@@ -138,6 +143,7 @@ impl PairingMessage {
             anywhere_host: None,
             client_kind: None,
             supports_desktop_input: None,
+            input_needs_permission: None,
         }
     }
 
@@ -374,6 +380,18 @@ mod tests {
         let ok = PairingMessage::parse(br#"{"type":"auth_success","supportsDesktopInput":true,"supportsPointer":true}"#).unwrap();
         assert_eq!(ok.supports_desktop_input, Some(true));
         assert_eq!(PairingMessage::parse(br#"{"type":"auth_success"}"#).unwrap().supports_desktop_input, None);
+    }
+
+    #[test]
+    fn input_needs_permission_is_read_from_both_success_replies() {
+        let ok = PairingMessage::parse(br#"{"type":"auth_success","deviceName":"Studio Mac","supportsDesktopInput":true,"inputNeedsPermission":true}"#).unwrap();
+        assert_eq!(ok.input_needs_permission, Some(true));
+        let paired = PairingMessage::parse(br#"{"type":"pair_success","inputNeedsPermission":false}"#).unwrap();
+        assert_eq!(paired.input_needs_permission, Some(false));
+        assert_eq!(PairingMessage::parse(br#"{"type":"auth_success"}"#).unwrap().input_needs_permission, None);
+        // Never on the wire unless set (Beacon for Windows never sets it).
+        let v: Value = serde_json::from_slice(&PairingMessage::new(PairingType::AuthSuccess).encode()).unwrap();
+        assert!(v.get("inputNeedsPermission").is_none());
     }
 
     #[test]

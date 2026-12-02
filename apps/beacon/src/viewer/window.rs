@@ -330,10 +330,18 @@ fn register() {
     });
 }
 
+/// The title's note when the host drops input until its OS allows it.
+fn view_only_note(name: &str) -> String {
+    format!("View only. To control it, allow Beacon in Privacy & Security, Accessibility on {name}.")
+}
+
 fn title(s: &State) -> String {
     let via = if s.info.relayed { " \u{00B7} Through Beam Anywhere" } else { "" };
     let base = format!("{} \u{00B7} Beacon{via}", s.info.name);
-    if !s.captured {
+    if s.info.input_needs_permission {
+        // Shown for the whole session: input is still sent in case it's allowed meanwhile.
+        format!("{base} \u{00B7} {}", view_only_note(&s.info.name))
+    } else if !s.captured {
         format!("{base} \u{00B7} Click the stream to control it")
     } else if s.hint {
         format!("{base} \u{00B7} Ctrl+Alt+Shift for the menu")
@@ -377,7 +385,12 @@ pub fn run(mut session: Session, conn: Conn, info: HostInfo, preset: &str, test:
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            &HSTRING::from(format!("{} \u{00B7} Beacon{}", info.name, if info.relayed { " \u{00B7} Through Beam Anywhere" } else { "" })),
+            &HSTRING::from(format!(
+                "{} \u{00B7} Beacon{}{}",
+                info.name,
+                if info.relayed { " \u{00B7} Through Beam Anywhere" } else { "" },
+                if info.input_needs_permission { format!(" \u{00B7} {}", view_only_note(&info.name)) } else { String::new() }
+            )),
             WS_OVERLAPPEDWINDOW,
             x,
             y,

@@ -416,6 +416,7 @@ pub fn run_test(args: &[String]) {
                     "audioCodec": info.audio_codec,
                     "supportsPointer": info.supports_pointer,
                     "supportsDesktopInput": info.supports_desktop_input,
+                    "inputNeedsPermission": info.input_needs_permission,
                     "maximumVideoDimension": info.maximum_video_dimension,
                 });
                 out["pairedNow"] = json!(info.paired_now);

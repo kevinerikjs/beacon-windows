@@ -87,6 +87,9 @@ pub struct HostInfo {
     pub anywhere_host: Option<String>,
     /// The session runs through the Beam Anywhere relay.
     pub relayed: bool,
+    /// The host drops input until its operating system allows it (macOS Accessibility): the
+    /// window says the session is view only. Input is still sent, it may be allowed mid-session.
+    pub input_needs_permission: bool,
 }
 
 /// Counters for the log and the test hook.
@@ -501,11 +504,17 @@ pub fn connect(target: &Target, store: &ViewerStore, prompt: &dyn CodePrompt, pr
             paired_now,
             anywhere_host: ok.anywhere_host.clone().filter(|h| !h.is_empty()),
             relayed,
+            input_needs_permission: ok.input_needs_permission == Some(true),
         };
         let via = if relayed { "through Beam Anywhere".to_string() } else { format!("at {addr}") };
         log::info!(
-            "viewer: signed in to {} {via} ({}, {}; pointer {}, desktop input {})",
-            info.name, info.video_codec, info.audio_codec, info.supports_pointer, info.supports_desktop_input
+            "viewer: signed in to {} {via} ({}, {}; pointer {}, desktop input {}{})",
+            info.name,
+            info.video_codec,
+            info.audio_codec,
+            info.supports_pointer,
+            info.supports_desktop_input,
+            if info.input_needs_permission { ", input needs permission there" } else { "" }
         );
         // A host registers with the relay only once a paired device that has Beam Anywhere asks
         // (BEAM-154), so a computer paired only with viewers stays reachable too.

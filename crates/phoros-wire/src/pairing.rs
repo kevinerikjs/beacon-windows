@@ -261,6 +261,7 @@ mod tests {
                 assert_eq!(reply.shared_secret.as_deref(), Some(hex::encode(secret).as_str()));
                 assert_eq!(reply.supports_encryption, Some(true));
                 assert_eq!(reply.supports_desktop_input, Some(true));
+                assert_eq!(reply.input_needs_permission, None);
             }
             other => panic!("{other:?}"),
         }
@@ -300,6 +301,7 @@ mod tests {
         assert_eq!((s.video_codec, s.audio_codec), (VideoCodec::H264, AudioCodec::AacLc));
         assert_eq!(s.client_kind.as_deref(), Some("beacon-windows"));
         assert_eq!(s.reply.supports_desktop_input, None);
+        assert_eq!(s.reply.input_needs_permission, None);
         assert_eq!(s.reply.selected_video_codec.as_deref(), Some("h264"));
         assert!(authenticate(&req, &caps, store, Some("OTHER")).is_err());
         req.shared_secret = Some(hex::encode([8u8; 32]));
