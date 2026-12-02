@@ -49,6 +49,11 @@ pub struct Settings {
     pub anywhere_enabled_by_device: bool,
     /// This PC's Beam Anywhere id (32 hex chars), made once.
     pub anywhere_host_id: String,
+    /// The viewer's quality, kept from one session to the next like Beacon for Mac's.
+    pub viewer_preset: String,
+    /// The viewer sends shortcuts with the Windows key to the other computer (on), or leaves
+    /// them to this PC (off). Beacon for Mac's "Send Keyboard Shortcuts".
+    pub viewer_send_shortcuts: bool,
 }
 
 impl Default for Settings {
@@ -65,6 +70,8 @@ impl Default for Settings {
             anywhere_allowed: true,
             anywhere_enabled_by_device: false,
             anywhere_host_id: String::new(),
+            viewer_preset: "auto".into(),
+            viewer_send_shortcuts: true,
         }
     }
 }

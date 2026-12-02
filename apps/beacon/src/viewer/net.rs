@@ -220,6 +220,28 @@ fn read_frame(s: &mut TcpStream, d: &mut FrameDecoder) -> Option<Vec<u8>> {
     }
 }
 
+/// How long a signed-in host may send nothing at all.
+const STALL: Duration = Duration::from_secs(20);
+
+/// `read_frame` for a signed-in session: Err(true) when the read timed out (the host went
+/// quiet), Err(false) when the connection closed or broke.
+fn read_frame_timed(s: &mut TcpStream, d: &mut FrameDecoder) -> Result<Vec<u8>, bool> {
+    let mut buf = vec![0u8; 65536];
+    loop {
+        match d.next_frame() {
+            Ok(Some(f)) => return Ok(f),
+            Ok(None) => {}
+            Err(_) => return Err(false),
+        }
+        match s.read(&mut buf) {
+            Ok(0) => return Err(false),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => return Err(true),
+            Err(_) => return Err(false),
+            Ok(n) => d.push(&buf[..n]),
+        }
+    }
+}
+
 enum Opened {
     Ok(Link),
     /// The host doesn't know this device (secure_reject unknown_device): pair again.
@@ -523,16 +545,19 @@ pub fn connect(target: &Target, store: &ViewerStore, prompt: &dyn CodePrompt, pr
             log::info!("viewer: asked {} to stay reachable through Beam Anywhere", info.name);
         }
         link.send(&ControlMessage::new("quality_request", Some(serde_json::json!({ "preset": preset }))).encode())?;
-        return Ok((start(link, sink, bridge), info));
+        let name = info.name.clone();
+        return Ok((start(link, sink, bridge, name), info));
     }
     Err("The computer refused the sign-in.".into())
 }
 
 /// Splits the link into a reader thread and a writer thread. `bridge`: the session runs through
 /// the relay (its ICE servers go to rtc2, its close reason to the window).
-fn start(link: Link, sink: Sink, bridge: Option<relay::Bridge>) -> Conn {
+fn start(link: Link, sink: Sink, bridge: Option<relay::Bridge>, name: String) -> Conn {
     let Link { s, d, sending, receiving } = link;
-    let _ = s.set_read_timeout(None);
+    // The host answers the writer's ping every 5 s, so 20 s of silence means it is gone (a
+    // computer that lost power or its network sends no FIN): Beacon for Mac's limit.
+    let _ = s.set_read_timeout(Some(STALL));
     let closed = Arc::new(AtomicBool::new(false));
     let stats = Arc::new(Stats::default());
     let rtc: Arc<Mutex<Option<rtc::Client>>> = Arc::new(Mutex::new(None));
@@ -577,7 +602,11 @@ fn start(link: Link, sink: Sink, bridge: Option<relay::Bridge>) -> Conn {
                 let mut rcv = receiving;
                 let mut asm = Assembler::default();
                 let reason = loop {
-                    let Some(sealed) = read_frame(&mut rs, &mut link_d) else { break "The connection to the computer was lost.".to_string() };
+                    let sealed = match read_frame_timed(&mut rs, &mut link_d) {
+                        Ok(f) => f,
+                        Err(true) => break format!("{name} stopped answering."),
+                        Err(false) => break "The connection to the computer was lost.".to_string(),
+                    };
                     let Ok(body) = rcv.open(&sealed) else { break "The connection failed its integrity check.".to_string() };
                     let p = if Packet::is_packet(&body) {
                         match Packet::parse(&body) {

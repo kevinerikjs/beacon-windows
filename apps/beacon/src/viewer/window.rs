@@ -50,20 +50,28 @@ const ID_QUALITY: usize = 0x1000;
 const ID_MUTE: usize = 0x2000;
 const ID_FULLSCREEN: usize = 0x2010;
 const ID_DISCONNECT: usize = 0x2020;
+const ID_SHORTCUTS: usize = 0x2030;
 
-/// Beam's presets the menu offers: id, label, longest edge (0: native).
+/// No picture for this long ends the session (Beacon for Mac's limit). A Beacon host sends a
+/// frame at least every 2 s even when nothing changes.
+const MEDIA_STALL: Duration = Duration::from_secs(10);
+
+/// Beam's presets the menu offers, as Beacon for Mac's viewer lists them: id, label, longest
+/// edge (0: native).
 const PRESETS: &[(&str, &str, u32)] = &[
     ("auto", "Auto", 0),
-    ("720p30", "720p, 30 fps", 1280),
-    ("720p60", "720p, 60 fps", 1280),
-    ("1080p30", "1080p, 30 fps", 1920),
-    ("1080p60", "1080p, 60 fps", 1920),
-    ("1440p30", "1440p, 30 fps", 2560),
-    ("1440p60", "1440p, 60 fps", 2560),
-    ("2160p30", "4K, 30 fps", 3840),
-    ("2160p60", "4K, 60 fps", 3840),
-    ("native30", "Native, 30 fps", 0),
-    ("native60", "Native, 60 fps", 0),
+    ("360p30", "360p \u{00B7} 30 fps", 640),
+    ("480p30", "480p \u{00B7} 30 fps", 854),
+    ("720p30", "720p \u{00B7} 30 fps", 1280),
+    ("720p60", "720p \u{00B7} 60 fps", 1280),
+    ("1080p30", "1080p \u{00B7} 30 fps", 1920),
+    ("1080p60", "1080p \u{00B7} 60 fps", 1920),
+    ("1440p30", "1440p \u{00B7} 30 fps", 2560),
+    ("1440p60", "1440p \u{00B7} 60 fps", 2560),
+    ("2160p30", "4K \u{00B7} 30 fps", 3840),
+    ("2160p60", "4K \u{00B7} 60 fps", 3840),
+    ("native30", "Native \u{00B7} 30 fps", 0),
+    ("native60", "Native \u{00B7} 60 fps", 0),
 ];
 
 /// How the window closed.
@@ -291,6 +299,13 @@ struct State {
     move_pending: Option<(f64, f64)>,
     fullscreen: Option<(WINDOWPLACEMENT, WINDOW_STYLE)>,
     preset: String,
+    /// What the host streams now (its quality_changed), for "Auto (720p · 30 fps)".
+    streaming_preset: Option<String>,
+    /// Shortcuts with the Windows key go to the host (settings: viewer_send_shortcuts).
+    send_shortcuts: bool,
+    /// Frames received so far (TCP and rtc2) and when that last grew.
+    media_seen: u64,
+    media_at: Instant,
     muted: bool,
     rtc: bool,
     outcome: Option<Outcome>,
@@ -438,6 +453,10 @@ pub fn run(mut session: Session, conn: Conn, info: HostInfo, preset: &str, test:
         move_pending: None,
         fullscreen: None,
         preset: preset.to_string(),
+        streaming_preset: None,
+        send_shortcuts: crate::settings::get().viewer_send_shortcuts,
+        media_seen: 0,
+        media_at: Instant::now(),
         muted: false,
         rtc: false,
         outcome: None,
@@ -536,9 +555,18 @@ fn fill_menu(menu: HMENU, s: &State, popup: bool) {
         if let Ok(q) = CreatePopupMenu() {
             for (i, id, label) in presets_for(s.info.maximum_video_dimension) {
                 let check = if s.preset == id { MF_CHECKED } else { MF_UNCHECKED };
-                add(q, MF_STRING | check, ID_QUALITY + i * 16, label);
+                // Auto says what it picked, like Beacon for Mac's quality menu.
+                let now = s.streaming_preset.as_deref().filter(|p| id == "auto" && s.preset == "auto" && *p != "auto");
+                let text = match now.and_then(|p| PRESETS.iter().find(|x| x.0 == p)) {
+                    Some(p) => format!("Auto ({})", p.1),
+                    None => label.to_string(),
+                };
+                add(q, MF_STRING | check, ID_QUALITY + i * 16, &text);
             }
             add(menu, MF_POPUP, q.0 as usize, "Quality");
+        }
+        if s.info.supports_desktop_input {
+            add(menu, MF_STRING | if s.send_shortcuts { MF_CHECKED } else { MF_UNCHECKED }, ID_SHORTCUTS, "Send Keyboard Shortcuts");
         }
         add(menu, MF_STRING | if s.muted { MF_CHECKED } else { MF_UNCHECKED }, ID_MUTE, "Mute Sound");
         add(menu, MF_STRING | if s.fullscreen.is_some() { MF_CHECKED } else { MF_UNCHECKED }, ID_FULLSCREEN, "Full Screen\tF11");
@@ -590,6 +618,18 @@ fn command(hwnd: HWND, id: usize) {
             });
             build_system_menu(hwnd);
         }
+        ID_SHORTCUTS => {
+            with(|s| {
+                s.send_shortcuts = !s.send_shortcuts;
+                let on = s.send_shortcuts;
+                crate::settings::update(|x| x.viewer_send_shortcuts = on);
+                log::info!("viewer: shortcuts with the Windows key {}", if on { "go to the host" } else { "stay on this PC" });
+                if !on {
+                    s.release_win();
+                }
+            });
+            build_system_menu(hwnd);
+        }
         ID_FULLSCREEN => toggle_fullscreen(hwnd),
         ID_DISCONNECT => unsafe {
             let _ = DestroyWindow(hwnd);
@@ -599,6 +639,9 @@ fn command(hwnd: HWND, id: usize) {
             with(|s| {
                 log::info!("viewer: quality {preset}");
                 s.preset = preset.to_string();
+                if s.test.is_none() {
+                    crate::settings::update(|x| x.viewer_preset = preset.to_string());
+                }
                 s.conn.send(&ControlMessage::new("quality_request", Some(json!({ "preset": preset }))));
             });
             build_system_menu(hwnd);
@@ -777,6 +820,18 @@ impl State {
         }
     }
 
+    /// Send Keyboard Shortcuts went off: a Windows key the host holds goes up there.
+    fn release_win(&mut self) {
+        for usage in [0xE3u16, 0xE7] {
+            if self.keys.contains(&usage) {
+                self.keys.retain(|u| *u != usage);
+                if self.info.supports_desktop_input {
+                    self.conn.send(&ControlMessage::key_event(usage as u32, false));
+                }
+            }
+        }
+    }
+
     fn holding(&self, a: u16, b: u16) -> bool {
         self.keys.contains(&a) || self.keys.contains(&b)
     }
@@ -787,6 +842,14 @@ impl State {
             return false;
         }
         let Some(usage) = crate::hid::usage_for(vk as u16, scan as u16, extended) else { return false };
+        // Send Keyboard Shortcuts off: the Windows key, and every key pressed while this PC
+        // holds it, stay on this PC (Win+D, Win+Tab, Win+L ...).
+        if !self.send_shortcuts && !self.keys.contains(&usage) {
+            let local_win = unsafe { (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0 || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0 };
+            if usage == 0xE3 || usage == 0xE7 || local_win {
+                return false;
+            }
+        }
         let any_modifier = self.keys.iter().any(|u| crate::hid::is_modifier(*u));
         // F11 alone is this window's full screen switch.
         if usage == 0x44 && !any_modifier {
@@ -939,9 +1002,24 @@ impl State {
         r.draw();
     }
 
-    /// Once a second: the free tier, quality feedback for Auto, keyframe requests, the test.
+    /// Once a second: the free tier, quality feedback for Auto, keyframe requests, a stalled
+    /// stream, the test.
     fn tick(&mut self) {
         if self.ended.is_some() {
+            return;
+        }
+        let media = self.conn.stats.frames_tcp.load(Ordering::Relaxed) + self.conn.stats.frames_rtc.load(Ordering::Relaxed);
+        if media != self.media_seen {
+            self.media_seen = media;
+            self.media_at = Instant::now();
+        } else if self.media_at.elapsed() >= MEDIA_STALL {
+            let reason = format!("The stream from {} stopped.", self.info.name);
+            log::info!("viewer: {reason} (no frame for {} s)", MEDIA_STALL.as_secs());
+            self.conn.close();
+            if self.outcome.is_none() {
+                self.outcome = Some(Outcome::Ended(reason.clone()));
+            }
+            self.show_ended(reason);
             return;
         }
         let decoded = self.shared.decoded.load(Ordering::Relaxed);
@@ -981,6 +1059,7 @@ impl State {
     fn event(&mut self, m: Media) {
         match m {
             Media::Quality(p) => {
+                self.streaming_preset = Some(p.clone());
                 if self.preset != p && self.preset != "auto" {
                     log::info!("viewer: host streams {p}");
                 }

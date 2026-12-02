@@ -286,13 +286,14 @@ fn connect_from_ui(target: Target) {
                 return;
             }
             let session = window::Session::new();
-            let result = net::connect(&target, &store(), &UiPrompt, "auto", session.sink());
+            let preset = crate::settings::get().viewer_preset;
+            let result = net::connect(&target, &store(), &UiPrompt, &preset, session.sink());
             match result {
                 Ok((conn, info)) => {
                     crate::purchases::signed_in_to_host(info.anywhere_host.as_deref());
                     post(json!({ "type": "connected", "name": info.name }));
                     crate::ui::close_page(Page::Viewer);
-                    let (outcome, report) = window::run(session, conn, info.clone(), "auto", None);
+                    let (outcome, report) = window::run(session, conn, info.clone(), &preset, None);
                     log::info!(
                         "viewer: session with {} ended ({outcome:?}): {} frames decoded, {} presented, {} s",
                         info.name, report.decoded, report.presents, report.seconds as u64
