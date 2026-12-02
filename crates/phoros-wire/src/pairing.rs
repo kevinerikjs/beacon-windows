@@ -31,6 +31,8 @@ pub struct HostCapabilities {
     pub host_platform: Option<String>,
     /// This host's Beam Anywhere id, shared with paired devices (BEAM-154).
     pub anywhere_host: Option<String>,
+    /// The host acts on `media_key.keyEvent`, pointer `hover` and button `middle` (BEAM-155).
+    pub supports_desktop_input: bool,
     /// Video codecs this machine can encode, best first.
     pub video_codecs: Vec<VideoCodec>,
     /// Audio codecs this machine can encode, best first.
@@ -55,6 +57,7 @@ impl HostCapabilities {
         m.supports_encryption = flag(self.supports_encryption);
         m.host_platform = self.host_platform.clone();
         m.anywhere_host = self.anywhere_host.clone();
+        m.supports_desktop_input = flag(self.supports_desktop_input);
         m
     }
 }
@@ -158,6 +161,8 @@ impl PairingHost {
 #[derive(Debug, PartialEq)]
 pub struct Session {
     pub device_id: String,
+    /// `clientKind` from the request: a Beacon viewer, or None for Beam.
+    pub client_kind: Option<String>,
     pub video_codec: VideoCodec,
     pub audio_codec: AudioCodec,
     pub wants_audio: bool,
@@ -207,6 +212,7 @@ pub fn authenticate(
     reply.selected_audio_codec = Some(audio_codec.wire_name().into());
     Ok(Session {
         device_id: id,
+        client_kind: request.client_kind.clone(),
         video_codec,
         audio_codec,
         wants_audio: request.wants_audio.unwrap_or(true),
@@ -244,7 +250,7 @@ mod tests {
 
     #[test]
     fn right_code_pairs_and_returns_the_secret_once() {
-        let caps = HostCapabilities { device_name: Some("PC".into()), supports_encryption: true, ..Default::default() };
+        let caps = HostCapabilities { device_name: Some("PC".into()), supports_encryption: true, supports_desktop_input: true, ..Default::default() };
         let now = Instant::now();
         let mut host = PairingHost::default();
         let (challenge, code) = host.begin(&hello("D"), &caps, now).unwrap();
@@ -254,6 +260,7 @@ mod tests {
                 assert_eq!(device_id, "D");
                 assert_eq!(reply.shared_secret.as_deref(), Some(hex::encode(secret).as_str()));
                 assert_eq!(reply.supports_encryption, Some(true));
+                assert_eq!(reply.supports_desktop_input, Some(true));
             }
             other => panic!("{other:?}"),
         }
@@ -288,8 +295,11 @@ mod tests {
         req.supported_video_codecs = Some(vec!["hevc".into(), "h264".into()]);
         req.supported_audio_codecs = Some(vec!["aac_lc".into(), "pcm_f32le".into()]);
         let store = |id: &str| (id == "D").then_some(secret);
+        req.client_kind = Some("beacon-windows".into());
         let s = authenticate(&req, &caps, store, Some("D")).unwrap();
         assert_eq!((s.video_codec, s.audio_codec), (VideoCodec::H264, AudioCodec::AacLc));
+        assert_eq!(s.client_kind.as_deref(), Some("beacon-windows"));
+        assert_eq!(s.reply.supports_desktop_input, None);
         assert_eq!(s.reply.selected_video_codec.as_deref(), Some("h264"));
         assert!(authenticate(&req, &caps, store, Some("OTHER")).is_err());
         req.shared_secret = Some(hex::encode([8u8; 32]));

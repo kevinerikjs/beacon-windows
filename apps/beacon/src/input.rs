@@ -1,9 +1,17 @@
 //! Plays Beam's input back with SendInput: taps, drags and scrolling at normalised points on
 //! the streamed screen, typed text, single keystrokes with modifiers, special keys and media
 //! keys. Beam sends macOS modifier masks: ⌘ becomes Ctrl, ⌥ Alt, ⌃ the Windows key.
+//!
+//! A Beacon viewer (BEAM-155, `supportsDesktopInput`) sends physical keys as HID usages
+//! (`keyEvent`), the cursor with no button held (`hover`) and the middle button. Keys go out
+//! as scan codes, so they land where they sit on this PC's layout; the keys a session holds
+//! are tracked and released when it ends.
 
 use beacon_host_core::phoros_wire::message::ControlMessage;
+use beacon_host_core::SessionId;
 use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::Mutex;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};
 
@@ -238,10 +246,77 @@ fn move_to(nx: f64, ny: f64) -> INPUT {
 }
 
 fn buttons(button: &str) -> (MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS) {
-    if button == "right" {
-        (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
-    } else {
-        (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
+    match button {
+        "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+        _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+    }
+}
+
+/// What each session holds down: HID usages, and mouse buttons from `pointer` down.
+#[derive(Default)]
+struct Held {
+    keys: Vec<u16>,
+    buttons: Vec<String>,
+    /// Key events played this session (logged at the first and at the end).
+    key_events: u64,
+}
+
+static HELD: Mutex<Option<HashMap<SessionId, Held>>> = Mutex::new(None);
+
+fn with_held<R>(session: SessionId, f: impl FnOnce(&mut Held) -> R) -> R {
+    let mut g = HELD.lock().unwrap();
+    f(g.get_or_insert_with(HashMap::new).entry(session).or_default())
+}
+
+/// One HID key as SendInput wants it: by scan code (the physical key, whatever this PC's
+/// layout), except Pause and Num Lock, which only work by virtual key.
+fn hid_input(key: &crate::hid::Key, up: bool) -> INPUT {
+    let mut flags = if crate::hid::by_virtual_key(key) { KEYBD_EVENT_FLAGS(0) } else { KEYEVENTF_SCANCODE };
+    if key.extended {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(key.vk), wScan: key.scan, dwFlags: flags, time: 0, dwExtraInfo: 0 } } }
+}
+
+/// `media_key.keyEvent`: one physical key down or up. A down for a key already held is a
+/// repeat (the viewer forwards its keyboard's auto-repeat), posted as another key down.
+fn key_event(session: SessionId, ev: beacon_host_core::phoros_wire::message::KeyEvent) {
+    let Some(key) = crate::hid::lookup(ev.usage) else {
+        log::info!("keyEvent: usage {:#x} is not a key Beacon plays", ev.usage);
+        return;
+    };
+    with_held(session, |h| {
+        h.key_events += 1;
+        if h.key_events == 1 {
+            log::info!("session {session}: physical keys from a Beacon viewer (first: usage {:#x} {})", ev.usage, if ev.down { "down" } else { "up" });
+        }
+        if ev.down {
+            if !h.keys.contains(&key.usage) {
+                h.keys.push(key.usage);
+            }
+        } else {
+            h.keys.retain(|u| *u != key.usage);
+        }
+    });
+    send(&[hid_input(&key, !ev.down)]);
+}
+
+/// The session ended: let go of every key and button it was holding.
+pub fn release_session(session: SessionId) {
+    let held = HELD.lock().unwrap().as_mut().and_then(|m| m.remove(&session));
+    let Some(held) = held else { return };
+    if held.key_events > 0 {
+        log::info!("session {session} played {} key event(s)", held.key_events);
+    }
+    let mut v: Vec<INPUT> = held.keys.iter().rev().filter_map(|u| crate::hid::lookup(*u as u32)).map(|k| hid_input(&k, true)).collect();
+    v.extend(held.buttons.iter().map(|b| mouse(buttons(b).1, 0, 0, 0)));
+    if !v.is_empty() {
+        log::info!("session {session} ended holding {} key(s) and {} button(s): released", held.keys.len(), held.buttons.len());
+        send(&v);
     }
 }
 
@@ -249,13 +324,13 @@ fn num(v: &Value, k: &str) -> Option<f64> {
     v.get(k).and_then(Value::as_f64)
 }
 
-/// Handles one `media_key` message.
-pub fn media_key(msg: &ControlMessage) {
+/// Handles one `media_key` message from `session`.
+pub fn media_key(session: SessionId, msg: &ControlMessage) {
     let Some(p) = msg.payload.as_ref() else { return };
     // Beam tags clicks, pointer events and live keyboard keys with the ID of the click or
     // keyboard button that is on, so those payloads come first; a bare `controlID` (with
     // `text` for a prompt button) is a tap on one of our phone buttons.
-    let is_input = ["click", "pointer", "keystroke", "specialKey"].iter().any(|k| p.get(*k).is_some());
+    let is_input = ["click", "pointer", "keystroke", "specialKey", "keyEvent"].iter().any(|k| p.get(*k).is_some());
     if !is_input {
         if let Some(id) = p.get("controlID").and_then(Value::as_str) {
             // An ID we don't know (another host's layout, a test tool) is ignored.
@@ -265,7 +340,13 @@ pub fn media_key(msg: &ControlMessage) {
             return;
         }
     }
-    if let Some(click) = p.get("click") {
+    if let Some(ev) = beacon_host_core::phoros_wire::message::KeyEvent::from_media_key(p) {
+        key_event(session, ev);
+        return;
+    }
+    // A viewer may send `click.count` alongside a pointer down (the contract's "click.count on
+    // down"): the pointer decides, and Windows counts the series itself.
+    if let Some(click) = p.get("click").filter(|_| p.get("pointer").is_none()) {
         let (x, y) = (num(click, "x").unwrap_or(0.5), num(click, "y").unwrap_or(0.5));
         let (down, up) = buttons(click.get("button").and_then(Value::as_str).unwrap_or("left"));
         // count 2 or 3 is the 2nd or 3rd click of a series: Windows counts the series itself.
@@ -275,14 +356,24 @@ pub fn media_key(msg: &ControlMessage) {
     }
     if let Some(ptr) = p.get("pointer") {
         let (x, y) = (num(ptr, "x").unwrap_or(0.5), num(ptr, "y").unwrap_or(0.5));
-        let (down, up) = buttons(ptr.get("button").and_then(Value::as_str).unwrap_or("left"));
+        let button = ptr.get("button").and_then(Value::as_str).unwrap_or("left").to_string();
+        let (down, up) = buttons(&button);
         match ptr.get("phase").and_then(Value::as_str).unwrap_or("") {
             "down" => {
                 raise_streamed_window();
+                with_held(session, |h| h.buttons.push(button.clone()));
                 send(&[move_to(x, y), mouse(down, 0, 0, 0)])
             }
-            "move" => send(&[move_to(x, y)]),
-            "up" => send(&[move_to(x, y), mouse(up, 0, 0, 0)]),
+            // `hover` is a viewer's cursor with no button held: the same absolute move.
+            "move" | "hover" => send(&[move_to(x, y)]),
+            "up" => {
+                with_held(session, |h| {
+                    if let Some(i) = h.buttons.iter().position(|b| *b == button) {
+                        h.buttons.remove(i);
+                    }
+                });
+                send(&[move_to(x, y), mouse(up, 0, 0, 0)])
+            }
             "scroll" => {
                 // Points to wheel units: a notch (120) is about 40 points of content.
                 let dy = num(ptr, "dy").unwrap_or(0.0);

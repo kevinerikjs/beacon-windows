@@ -19,6 +19,9 @@ mod controls;
 mod discovery;
 #[cfg(windows)]
 mod gamepad;
+// HID usages to Windows keys: pure data, tested on any OS.
+#[allow(dead_code)]
+mod hid;
 #[cfg(windows)]
 mod http;
 #[cfg(windows)]

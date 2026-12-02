@@ -124,7 +124,13 @@ impl HostDelegate for App {
     }
 
     fn session_started(&self, session: SessionId, info: &SessionInfo) {
-        log::info!("session {session} signed in from {} ({:?}, {:?})", info.peer, info.video_codec, info.audio_codec);
+        log::info!(
+            "session {session} signed in from {} ({:?}, {:?}){}",
+            info.peer,
+            info.video_codec,
+            info.audio_codec,
+            info.client_kind.as_deref().map(|k| format!(", a {k} viewer")).unwrap_or_default()
+        );
         // A sleeping display gives capture nothing to send: wake it before the first frame.
         crate::power::session_started(session);
         if self.host().map(|h| h.signed_in_count()).unwrap_or(0) <= 1 {
@@ -147,6 +153,7 @@ impl HostDelegate for App {
 
     fn session_ended(&self, session: SessionId) {
         log::info!("session {session} ended");
+        input::release_session(session);
         crate::power::session_ended(session);
         ui::session_ended(session);
     }
@@ -169,7 +176,7 @@ impl HostDelegate for App {
                     }
                 }
             }
-            "media_key" => input::media_key(m),
+            "media_key" => input::media_key(session, m),
             "window_list_request" => {
                 let list: Vec<(u64, String, String)> = windows_list::list().into_iter().map(|w| (w.id as u64, w.title, w.app)).collect();
                 if let Some(h) = self.host() {
@@ -279,6 +286,8 @@ pub fn run() {
         host_platform: Some("windows".into()),
         anywhere_host: Some(crate::anywhere::host_id()),
         supports_pointer: true,
+        // keyEvent, hover and the middle button from a Beacon viewer (BEAM-155).
+        supports_desktop_input: true,
         supports_window_selection: true,
         // Only with ViGEmBus installed (it needs x64 Windows).
         supports_controller_input: crate::gamepad::available() && crate::settings::get().controller_enabled,

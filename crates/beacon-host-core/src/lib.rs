@@ -112,6 +112,9 @@ pub struct SessionInfo {
     pub preferred_audio_sample_rate: Option<f64>,
     /// Set when the session came through Beam Anywhere.
     pub anywhere: Option<AnywhereSession>,
+    /// `clientKind` from auth_request: `beacon-mac` or `beacon-windows` for a Beacon viewer,
+    /// None for Beam (BEAM-155).
+    pub client_kind: Option<String>,
 }
 
 enum Outbound {
@@ -581,6 +584,7 @@ impl Host {
                             maximum_frame_rate: session.maximum_frame_rate,
                             preferred_audio_sample_rate: session.preferred_audio_sample_rate,
                             anywhere: self.clients.lock().unwrap().get(&id).and_then(|c| c.anywhere.clone()),
+                            client_kind: session.client_kind.clone(),
                         };
                         self.delegate.session_started(id, &info);
                         self.delegate.keyframe_needed();

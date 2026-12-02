@@ -97,6 +97,14 @@ pub struct PairingMessage {
     /// The host's Beam Anywhere id (package 1.8.0, BEAM-154). Absent: no Beam Anywhere.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub anywhere_host: Option<String>,
+    /// `"beacon-mac"` or `"beacon-windows"` on hello and auth_request from a Beacon viewer
+    /// (1.8.0, BEAM-155). Absent: Beam. For labels in the host's device list only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_kind: Option<String>,
+    /// pair_success and auth_success: the host acts on `media_key.keyEvent`, pointer phase
+    /// `hover` and button `middle` (1.8.0, BEAM-155).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_desktop_input: Option<bool>,
 }
 
 impl PairingMessage {
@@ -128,6 +136,8 @@ impl PairingMessage {
             supports_encryption: None,
             host_platform: None,
             anywhere_host: None,
+            client_kind: None,
+            supports_desktop_input: None,
         }
     }
 
@@ -199,6 +209,76 @@ impl ControlMessage {
             Some((id, title, app)) => Self::new("capture_mode_changed", Some(json!({ "windowMode": true, "windowID": id, "title": title, "app": app }))),
             None => Self::new("capture_mode_changed", Some(json!({ "windowMode": false }))),
         }
+    }
+}
+
+/// `clientKind` of Beacon for Windows' viewer (BEAM-155).
+pub const CLIENT_KIND_BEACON_WINDOWS: &str = "beacon-windows";
+/// `clientKind` of Beacon for Mac's viewer.
+pub const CLIENT_KIND_BEACON_MAC: &str = "beacon-mac";
+
+/// `media_key.pointer.phase` values. A host ignores a phase it does not know.
+pub mod pointer_phase {
+    pub const DOWN: &str = "down";
+    pub const MOVE: &str = "move";
+    pub const UP: &str = "up";
+    pub const SCROLL: &str = "scroll";
+    /// The cursor moved with no button held (1.8.0). Only to a host with `supportsDesktopInput`.
+    pub const HOVER: &str = "hover";
+}
+
+/// `media_key.pointer.button` and `media_key.click.button` values.
+pub mod pointer_button {
+    pub const LEFT: &str = "left";
+    pub const RIGHT: &str = "right";
+    /// 1.8.0. Only to a host with `supportsDesktopInput`.
+    pub const MIDDLE: &str = "middle";
+}
+
+/// `media_key.keyEvent` (1.8.0): one physical key going down or up. `usage` is the USB HID
+/// usage on the Keyboard/Keypad page (0x07), e.g. 0x04 = A, 0x28 = Return, 0xE0..0xE7 = left
+/// Ctrl, left Shift, left Alt, left GUI, right Ctrl, right Shift, right Alt, right GUI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyEvent {
+    pub usage: u32,
+    pub down: bool,
+}
+
+impl KeyEvent {
+    /// From a `media_key` payload, when it carries a well-formed `keyEvent`.
+    pub fn from_media_key(payload: &Value) -> Option<Self> {
+        serde_json::from_value(payload.get("keyEvent")?.clone()).ok()
+    }
+}
+
+impl ControlMessage {
+    /// A `media_key` with the given extra fields. `key` is required on the wire and ignored
+    /// when another field is present, so it is always `play_pause`.
+    pub fn media_key(fields: Value) -> Self {
+        let mut payload = json!({ "key": "play_pause" });
+        if let (Some(p), Value::Object(extra)) = (payload.as_object_mut(), fields) {
+            p.extend(extra);
+        }
+        Self::new("media_key", Some(payload))
+    }
+
+    /// `media_key.keyEvent`: one physical key down or up (HID usage page 7).
+    pub fn key_event(usage: u32, down: bool) -> Self {
+        Self::media_key(json!({ "keyEvent": KeyEvent { usage, down } }))
+    }
+
+    /// `media_key.pointer` at a point normalised to the frame (0...1, origin top left).
+    pub fn pointer(phase: &str, x: f64, y: f64, button: Option<&str>) -> Self {
+        let mut p = json!({ "phase": phase, "x": x, "y": y });
+        if let Some(b) = button {
+            p["button"] = json!(b);
+        }
+        Self::media_key(json!({ "pointer": p }))
+    }
+
+    /// `media_key.pointer` scroll, in points: positive `dy` moves the content down.
+    pub fn scroll(x: f64, y: f64, dx: f64, dy: f64) -> Self {
+        Self::media_key(json!({ "pointer": { "phase": pointer_phase::SCROLL, "x": x, "y": y, "dx": dx, "dy": dy } }))
     }
 }
 
@@ -283,6 +363,32 @@ mod tests {
         assert_eq!((o.address.as_str(), o.candidates), ("a:1", None));
         let m = ControlMessage::parse(br#"{"type":"transport_answer","payload":{"kind":"rtc2","address":"a:1","info":"i"}}"#).unwrap();
         assert_eq!(TransportOffer::from_message(&m).unwrap().candidates, None);
+    }
+
+    #[test]
+    fn viewer_fields_use_the_contract_names() {
+        let mut hello = PairingMessage::new(PairingType::AuthRequest);
+        hello.client_kind = Some(CLIENT_KIND_BEACON_WINDOWS.into());
+        let v: Value = serde_json::from_slice(&hello.encode()).unwrap();
+        assert_eq!(v, json!({"type":"auth_request","clientKind":"beacon-windows"}));
+        let ok = PairingMessage::parse(br#"{"type":"auth_success","supportsDesktopInput":true,"supportsPointer":true}"#).unwrap();
+        assert_eq!(ok.supports_desktop_input, Some(true));
+        assert_eq!(PairingMessage::parse(br#"{"type":"auth_success"}"#).unwrap().supports_desktop_input, None);
+    }
+
+    #[test]
+    fn media_key_input_messages() {
+        let v: Value = serde_json::from_slice(&ControlMessage::key_event(0xE3, true).encode()).unwrap();
+        assert_eq!(v, json!({"type":"media_key","payload":{"key":"play_pause","keyEvent":{"usage":227,"down":true}}}));
+        let m = ControlMessage::parse(&ControlMessage::key_event(4, false).encode()).unwrap();
+        assert_eq!(KeyEvent::from_media_key(m.payload.as_ref().unwrap()), Some(KeyEvent { usage: 4, down: false }));
+        assert_eq!(KeyEvent::from_media_key(&json!({"key":"play_pause","keyEvent":{"usage":"a"}})), None);
+        let v: Value = serde_json::from_slice(&ControlMessage::pointer(pointer_phase::HOVER, 0.25, 0.5, None).encode()).unwrap();
+        assert_eq!(v["payload"]["pointer"], json!({"phase":"hover","x":0.25,"y":0.5}));
+        let v: Value = serde_json::from_slice(&ControlMessage::pointer(pointer_phase::DOWN, 0.0, 1.0, Some(pointer_button::MIDDLE)).encode()).unwrap();
+        assert_eq!(v["payload"]["pointer"]["button"], json!("middle"));
+        let v: Value = serde_json::from_slice(&ControlMessage::scroll(0.5, 0.5, 0.0, -40.0).encode()).unwrap();
+        assert_eq!(v["payload"]["pointer"], json!({"phase":"scroll","x":0.5,"y":0.5,"dx":0.0,"dy":-40.0}));
     }
 
     #[test]

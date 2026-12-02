@@ -444,6 +444,55 @@ fn main() {
         return;
     }
 
+    // FAKE_KEY_EVENTS: a Beacon viewer's desktop input (BEAM-155) to a host that advertised
+    // supportsDesktopInput: Win+R, "notepad", Return, then a typed line with Shift chords,
+    // hover moves, and a Shift left held so the host must release it at the end.
+    if std::env::var_os("FAKE_KEY_EVENTS").is_some() {
+        println!("host supportsDesktopInput: {:?}", ok.supports_desktop_input);
+        let key = |link: &mut Link, usage: u32, down: bool| link.send(&ControlMessage::key_event(usage, down).encode());
+        let tap = |link: &mut Link, usage: u32| {
+            key(link, usage, true);
+            key(link, usage, false);
+        };
+        // HID usages: letters from 0x04, digits 1..9 0 from 0x1E, space 0x2C, Return 0x28.
+        let type_text = |link: &mut Link, text: &str| {
+            for c in text.chars() {
+                let (usage, shift) = match c {
+                    'a'..='z' => (0x04 + (c as u32 - 'a' as u32), false),
+                    'A'..='Z' => (0x04 + (c as u32 - 'A' as u32), true),
+                    '1'..='9' => (0x1E + (c as u32 - '1' as u32), false),
+                    '0' => (0x27, false),
+                    ' ' => (0x2C, false),
+                    '!' => (0x1E, true),
+                    '-' => (0x2D, false),
+                    _ => continue,
+                };
+                if shift { key(link, 0xE1, true); }
+                tap(link, usage);
+                if shift { key(link, 0xE1, false); }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        };
+        key(&mut link, 0xE3, true); // left GUI: the Windows key
+        tap(&mut link, 0x15); // R
+        key(&mut link, 0xE3, false);
+        std::thread::sleep(Duration::from_millis(1200));
+        type_text(&mut link, "notepad");
+        tap(&mut link, 0x28);
+        std::thread::sleep(Duration::from_millis(2500));
+        type_text(&mut link, "Hello from keyEvent BEAM-155!");
+        tap(&mut link, 0x28);
+        for i in 0..=20 {
+            let t = i as f64 / 20.0;
+            link.send(&ControlMessage::pointer("hover", 0.3 + 0.4 * t, 0.3 + 0.2 * t, None).encode());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        key(&mut link, 0xE1, true); // held on purpose
+        std::thread::sleep(Duration::from_millis(500));
+        println!("sent Win+R, notepad, a typed line, 21 hover moves, and left Shift held at the end");
+        return;
+    }
+
     // Like Beam: a click carries the ID of the click-mode button that is on, a live
     // keyboard key the ID of the keyboard button (Beacon for Windows' defaults: win.0, win.6).
     let tap = serde_json::json!({ "key": "play_pause", "controlID": "win.0", "click": { "x": 0.33, "y": 0.97, "button": "left" } });
