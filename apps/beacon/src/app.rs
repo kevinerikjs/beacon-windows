@@ -125,6 +125,8 @@ impl HostDelegate for App {
 
     fn session_started(&self, session: SessionId, info: &SessionInfo) {
         log::info!("session {session} signed in from {} ({:?}, {:?})", info.peer, info.video_codec, info.audio_codec);
+        // A sleeping display gives capture nothing to send: wake it before the first frame.
+        crate::power::session_started(session);
         if self.host().map(|h| h.signed_in_count()).unwrap_or(0) <= 1 {
             self.apply_default_target();
         }
@@ -145,6 +147,7 @@ impl HostDelegate for App {
 
     fn session_ended(&self, session: SessionId) {
         log::info!("session {session} ended");
+        crate::power::session_ended(session);
         ui::session_ended(session);
     }
 

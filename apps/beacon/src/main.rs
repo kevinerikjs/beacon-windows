@@ -28,6 +28,8 @@ mod logging;
 #[cfg(windows)]
 mod mf;
 #[cfg(windows)]
+mod power;
+#[cfg(windows)]
 mod settings;
 #[cfg(windows)]
 mod state;
