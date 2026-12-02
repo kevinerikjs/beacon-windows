@@ -57,6 +57,7 @@ impl App {
                 c.set_cursor(self.cursor.load(Ordering::SeqCst));
                 *self.capture.lock().unwrap() = Some(c);
                 state::set_window(window);
+                ui::refresh(); // the tray icon shows window mode
                 // Remembered for "No default (last used)" in Settings, Display, On Connect.
                 let last = window.and_then(|id| windows_list::list().into_iter().find(|w| w.id == id)).map(|w| (w.app, w.title));
                 crate::settings::update(|s| s.last_window = last);

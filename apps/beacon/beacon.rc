@@ -1,2 +1,6 @@
 // Beacon's icon (the Beam/Beacon app icon). ID 1 is what ui.rs loads for the tray and windows.
 1 ICON "assets/beacon.ico"
+// The tray while streaming (violet dot) and while streaming one window (orange dot), as Beacon
+// for Mac marks its menu bar icon.
+2 ICON "assets/beacon-streaming.ico"
+3 ICON "assets/beacon-window.ico"

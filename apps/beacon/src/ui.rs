@@ -306,10 +306,6 @@ fn show_menu(window: HWND) {
         add(menu, MF_STRING, ID_PICKER, "Beam a Specific Window\u{2026}");
         separator(menu);
 
-        // Beacon as the viewer (BEAM-155)
-        add(menu, MF_STRING, ID_CONNECT, "Connect to Another Computer\u{2026}");
-        separator(menu);
-
         // Paired devices
         add(menu, MF_STRING | MF_DISABLED, 0, "Paired Devices");
         for (i, d) in paired.iter().enumerate() {
@@ -319,6 +315,10 @@ fn show_menu(window: HWND) {
             }
         }
         add(menu, MF_STRING, ID_PAIR, if paired.is_empty() { "Pair New Device\u{2026}" } else { "Pair Another Device\u{2026}" });
+        separator(menu);
+
+        // Beacon as the viewer (BEAM-155), where Beacon for Mac has it.
+        add(menu, MF_STRING, ID_CONNECT, "Connect to Another Computer\u{2026}");
         separator(menu);
 
         add(menu, MF_STRING, ID_PREFERENCES, "Preferences\u{2026}");
@@ -374,7 +374,17 @@ fn update_tray_tip() {
         [one] => format!("Beacon: streaming to {}", one.name),
         many => format!("Beacon: streaming to {} devices", many.len()),
     };
-    let mut nid = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: window, uID: 1, uFlags: NIF_TIP, ..Default::default() };
+    // Like Beacon for Mac's menu bar icon: a violet dot while streaming, orange in window mode.
+    let icon_id = match (sessions.is_empty(), crate::state::get().window.is_some()) {
+        (true, _) => 1,
+        (false, false) => 2,
+        (false, true) => 3,
+    };
+    let icon = unsafe {
+        let instance = GetModuleHandleW(None).unwrap_or_default();
+        LoadIconW(Some(instance.into()), PCWSTR(icon_id as _)).unwrap_or_default()
+    };
+    let mut nid = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: window, uID: 1, uFlags: NIF_TIP | NIF_ICON, hIcon: icon, ..Default::default() };
     for (i, c) in tip.encode_utf16().take(127).enumerate() {
         nid.szTip[i] = c;
     }
@@ -803,11 +813,14 @@ fn on_page_closed(page: Page) {
 unsafe extern "system" fn tray_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_HOTKEY if wparam.0 as i32 == HOTKEY_ID => {
-            // Toggle: stream the front window, or back to the whole screen.
+            // Like Beacon for Mac: in window mode back to the whole screen, otherwise the
+            // window picker to choose a window to beam.
             if let Some(ui) = UI.get() {
-                let front = crate::windows_list::id_of(GetForegroundWindow());
-                let target = if crate::state::get().window == Some(front) { None } else { Some(front) };
-                (ui.actions.select_window)(target);
+                if crate::state::get().window.is_some() {
+                    (ui.actions.select_window)(None);
+                } else {
+                    web::open(Page::Picker);
+                }
             }
             LRESULT(0)
         }
