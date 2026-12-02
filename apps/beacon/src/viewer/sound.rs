@@ -26,8 +26,9 @@ pub enum Feed {
 pub struct Player {
     tx: Sender<Feed>,
     pub muted: Arc<AtomicBool>,
-    /// Frames handed to the device, for the test hook.
+    /// Frames handed to the device, and frames the jitter buffer dropped, for the test hook.
     pub frames_played: Arc<AtomicU64>,
+    pub frames_dropped: Arc<AtomicU64>,
 }
 
 impl Player {
@@ -35,17 +36,18 @@ impl Player {
         let (tx, rx) = channel();
         let muted = Arc::new(AtomicBool::new(false));
         let frames_played = Arc::new(AtomicU64::new(0));
-        let (m, f) = (muted.clone(), frames_played.clone());
+        let frames_dropped = Arc::new(AtomicU64::new(0));
+        let (m, f, d) = (muted.clone(), frames_played.clone(), frames_dropped.clone());
         std::thread::Builder::new()
             .name("viewer-sound".into())
             .spawn(move || {
                 unsafe {
                     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 }
-                run(rx, m, f);
+                run(rx, m, f, d);
             })
             .ok();
-        Player { tx, muted, frames_played }
+        Player { tx, muted, frames_played, frames_dropped }
     }
 
     pub fn feed(&self, f: Feed) {
@@ -151,7 +153,7 @@ impl Drop for Output {
     }
 }
 
-fn run(rx: Receiver<Feed>, muted: Arc<AtomicBool>, played: Arc<AtomicU64>) {
+fn run(rx: Receiver<Feed>, muted: Arc<AtomicBool>, played: Arc<AtomicU64>, dropped: Arc<AtomicU64>) {
     let (mut rate, mut channels) = (48000u32, 2u32);
     let mut out: Option<Output> = None;
     let mut aac: Option<AacDecoder> = None;
@@ -219,7 +221,9 @@ fn run(rx: Receiver<Feed>, muted: Arc<AtomicBool>, played: Arc<AtomicU64>) {
         // Jitter buffer: start at 40 ms, never let it grow past 200 ms (drop the oldest).
         if queue.len() > ms(200) {
             let drop = queue.len() - ms(60);
-            queue.drain(..drop - drop % ch);
+            let drop = drop - drop % ch;
+            queue.drain(..drop);
+            dropped.fetch_add((drop / ch) as u64, Ordering::Relaxed);
         }
         if !started && queue.len() < ms(40) {
             continue;

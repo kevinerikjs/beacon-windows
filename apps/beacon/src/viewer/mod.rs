@@ -252,6 +252,15 @@ fn connect_from_ui(target: Target) {
         post(json!({ "type": "outOfTime", "text": usage::OUT_OF_TIME }));
         return;
     }
+    // This PC itself: its own input would come straight back (the test hook may, people don't).
+    if let Ok(addr) = net::resolve(&target.address) {
+        let local = addr.ip().is_loopback() || crate::discovery::local_ipv4().iter().any(|ip| std::net::IpAddr::V4(*ip) == addr.ip());
+        if local {
+            with_ui(|u| u.busy = false);
+            post(json!({ "type": "status", "busy": false, "error": true, "text": "That's this PC. Type the address of another computer." }));
+            return;
+        }
+    }
     let label = target.name.clone().unwrap_or_else(|| target.address.clone());
     post(json!({ "type": "status", "busy": true, "text": format!("Connecting to {label}…") }));
     std::thread::Builder::new()
@@ -263,7 +272,7 @@ fn connect_from_ui(target: Target) {
                 Ok((conn, info)) => {
                     post(json!({ "type": "connected", "name": info.name }));
                     crate::ui::close_page(Page::Viewer);
-                    let (outcome, report) = window::run(session, conn, info.clone(), None);
+                    let (outcome, report) = window::run(session, conn, info.clone(), "auto", None);
                     log::info!(
                         "viewer: session with {} ended ({outcome:?}): {} frames decoded, {} presented, {} s",
                         info.name, report.decoded, report.presents, report.seconds as u64
@@ -339,7 +348,7 @@ fn arg(args: &[String], name: &str) -> Option<String> {
 }
 
 /// `beacon.exe --view <host[:port]> [--code-file <path>] [--seconds N] [--result <json>]
-/// [--preset P] [--name N]`: connects, pairs if needed (reading the code from the file),
+/// [--preset P] [--name N] [--no-rtc]`: connects, pairs if needed (reading the code from the file),
 /// streams for N seconds in a real window, and writes what it measured. For unattended tests.
 pub fn run_test(args: &[String]) {
     let address = arg(args, "--view").unwrap_or_default();
@@ -348,6 +357,10 @@ pub fn run_test(args: &[String]) {
     let preset = arg(args, "--preset").unwrap_or_else(|| "auto".into());
     let code_file = arg(args, "--code-file").map(std::path::PathBuf::from).unwrap_or_else(|| crate::logging::data_dir().join("viewer-code.txt"));
     let target = Target { address: address.clone(), name: arg(args, "--name") };
+    // --no-rtc: ignore the rtc2 offer, media stays on the TCP connection (v1).
+    if args.iter().any(|a| a == "--no-rtc") {
+        std::env::set_var("BEACON_VIEWER_NO_RTC", "1");
+    }
     let prompt = FilePrompt { path: code_file, since: Mutex::new(SystemTime::now()) };
     log::info!("viewer test: {address} for {seconds} s at {preset}");
     let started = std::time::Instant::now();
@@ -375,7 +388,7 @@ pub fn run_test(args: &[String]) {
                     "maximumVideoDimension": info.maximum_video_dimension,
                 });
                 out["pairedNow"] = json!(info.paired_now);
-                let (outcome, r) = window::run(session, conn, info, Some(window::TestRun { seconds }));
+                let (outcome, r) = window::run(session, conn, info, &preset, Some(window::TestRun { seconds }));
                 use std::sync::atomic::Ordering::Relaxed;
                 out["outcome"] = json!(match outcome {
                     window::Outcome::TestDone => "done".to_string(),
@@ -400,7 +413,7 @@ pub fn run_test(args: &[String]) {
                     "rendererGpu": r.renderer_hardware,
                     "fps": ((r.decoded as f64 / r.seconds.max(0.1)) * 10.0).round() / 10.0,
                 });
-                out["audio"] = json!({ "chunks": stats.audio_chunks.load(Relaxed), "framesPlayed": r.audio_frames_played });
+                out["audio"] = json!({ "chunks": stats.audio_chunks.load(Relaxed), "framesPlayed": r.audio_frames_played, "framesDropped": r.audio_frames_dropped });
                 out["rtc2"] = json!({
                     "offered": stats.rtc_offered.load(Relaxed),
                     "connected": stats.rtc_connected.load(Relaxed),

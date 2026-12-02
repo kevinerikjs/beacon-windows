@@ -128,7 +128,8 @@ fn run_page_ops() {
     for op in ops {
         match op {
             PageOp::Post(page, msg, open) => {
-                if open && !web::is_open(page) {
+                // Opens it, or brings it to the front (the pairing code needs typing there).
+                if open {
                     web::open(page);
                 }
                 if web::is_open(page) {

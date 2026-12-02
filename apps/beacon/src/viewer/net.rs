@@ -153,6 +153,8 @@ pub fn resolve(address: &str) -> Result<SocketAddr, String> {
         .ok_or_else(|| format!("Can't find {a}."))
 }
 
+const NO_ANSWER: &str = "The computer didn't answer. Check that Beacon is running there, then try again.";
+
 struct Link {
     s: TcpStream,
     d: FrameDecoder,
@@ -182,17 +184,31 @@ enum Opened {
 }
 
 impl Link {
-    fn open(addr: SocketAddr, c: Client) -> Result<Opened, String> {
+    /// Opens the encrypted connection. A host that doesn't take the connection within 6 s, or
+    /// doesn't answer the handshake within 8 s, gets one more try (a Mac on Wi-Fi sometimes
+    /// misses the first one after a quiet spell).
+    fn open(addr: SocketAddr, client: impl Fn() -> Client) -> Result<Opened, String> {
+        match Self::open_once(addr, client(), Duration::from_secs(8)) {
+            Err(e) if e == NO_ANSWER || e.contains("didn't answer") => {
+                log::info!("viewer: {addr} didn't answer; trying once more");
+                Self::open_once(addr, client(), Duration::from_secs(12))
+            }
+            other => other,
+        }
+    }
+
+    fn open_once(addr: SocketAddr, c: Client, wait: Duration) -> Result<Opened, String> {
         let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(6)).map_err(|e| match e.kind() {
             std::io::ErrorKind::TimedOut => format!("{addr} didn't answer. Check that Beacon is running there."),
             std::io::ErrorKind::ConnectionRefused => format!("{addr} refused the connection. Check that Beacon is running there."),
             _ => format!("Can't reach {addr}: {e}"),
         })?;
         let _ = s.set_nodelay(true);
-        s.set_read_timeout(Some(Duration::from_secs(15))).ok();
+        s.set_read_timeout(Some(wait)).ok();
         s.write_all(&framing::encode(&c.hello().encode())).map_err(|e| e.to_string())?;
         let mut d = FrameDecoder::new();
-        let reply = read_frame(&mut s, &mut d).ok_or("The computer closed the connection.")?;
+        let reply = read_frame(&mut s, &mut d).ok_or(NO_ANSWER)?;
+        s.set_read_timeout(Some(Duration::from_secs(15))).ok();
         let msg = HandshakeMessage::parse(&reply).ok_or("This computer runs a Beacon too old to connect to. Update it first.")?;
         if msg.kind == HandshakeType::Reject {
             if msg.error.as_deref() == Some(UNKNOWN_DEVICE) {
@@ -252,7 +268,7 @@ pub fn audio_codecs() -> Vec<String> {
 }
 
 fn pair(addr: SocketAddr, target: &Target, store: &ViewerStore, prompt: &dyn CodePrompt) -> Result<String, String> {
-    let Opened::Ok(mut link) = Link::open(addr, Client::pair())? else { return Err("The computer refused pairing.".into()) };
+    let Opened::Ok(mut link) = Link::open(addr, Client::pair)? else { return Err("The computer refused pairing.".into()) };
     let mut hello = PairingMessage::new(PairingType::Hello);
     hello.device_id = Some(store.device_id());
     hello.device_name = Some(crate::discovery::computer_name());
@@ -335,7 +351,7 @@ pub fn connect(target: &Target, store: &ViewerStore, prompt: &dyn CodePrompt, pr
                 }
             }
         };
-        let mut link = match Link::open(addr, Client::authenticate(&store.device_id(), secret))? {
+        let mut link = match Link::open(addr, || Client::authenticate(&store.device_id(), secret))? {
             Opened::Ok(l) => l,
             Opened::Unknown => {
                 log::info!("viewer: {name} doesn't know this PC any more; pairing again");

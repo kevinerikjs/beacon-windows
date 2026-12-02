@@ -88,6 +88,7 @@ pub struct Report {
     pub presents: u64,
     pub picture: (u32, u32),
     pub audio_frames_played: u64,
+    pub audio_frames_dropped: u64,
     pub seconds: f64,
     pub preset: String,
     pub rtc_path: Option<(String, String)>,
@@ -202,7 +203,18 @@ fn decode_loop(rx: Receiver<VideoMsg>, s: Arc<Shared>) {
                 if waiting_for_keyframe && !keyframe {
                     continue;
                 }
-                let Some((codec, ps)) = sets.clone() else { continue };
+                // No parameter sets yet (lost while rtc2 came up): a keyframe that carries its
+                // own SPS decodes as it is; otherwise ask the host for sets and a keyframe.
+                let (codec, ps) = match sets.clone() {
+                    Some(v) => v,
+                    None if keyframe && has_parameter_sets(&annex_b) => (if decoder.as_ref().is_some_and(|d| d.codec == VideoCodec::Hevc) { VideoCodec::Hevc } else { VideoCodec::H264 }, vec![]),
+                    None => {
+                        if keyframe {
+                            s.want_keyframe.store(true, Ordering::SeqCst);
+                        }
+                        continue;
+                    }
+                };
                 if decoder.is_none() {
                     match Decoder::new(codec) {
                         Ok(d) => {
@@ -239,6 +251,11 @@ fn decode_loop(rx: Receiver<VideoMsg>, s: Arc<Shared>) {
             }
         }
     }
+}
+
+/// True when an Annex B access unit carries an H.264 SPS (NAL type 7) in band.
+fn has_parameter_sets(annex_b: &[u8]) -> bool {
+    annex_b.windows(4).any(|w| w[0] == 0 && w[1] == 0 && w[2] == 1 && w[3] & 0x1F == 7)
 }
 
 /// The display's refresh rate (sent as `maximumFrameRate`).
@@ -332,7 +349,7 @@ fn set_title(s: &State) {
 
 /// Opens the window and runs it until it closes. Blocks the calling thread (its own message
 /// loop and keyboard hook live on it).
-pub fn run(mut session: Session, conn: Conn, info: HostInfo, test: Option<TestRun>) -> (Outcome, Report) {
+pub fn run(mut session: Session, conn: Conn, info: HostInfo, preset: &str, test: Option<TestRun>) -> (Outcome, Report) {
     register();
     let shared = session.shared.clone();
     let decoder_thread = {
@@ -400,7 +417,7 @@ pub fn run(mut session: Session, conn: Conn, info: HostInfo, test: Option<TestRu
         move_sent: Instant::now(),
         move_pending: None,
         fullscreen: None,
-        preset: "auto".into(),
+        preset: preset.to_string(),
         muted: false,
         rtc: false,
         outcome: None,
@@ -444,6 +461,7 @@ pub fn run(mut session: Session, conn: Conn, info: HostInfo, test: Option<TestRu
     shared.hwnd.store(0, Ordering::SeqCst);
     super::set_stream_window(0);
     let state = STATE.with(|s| s.borrow_mut().take()).unwrap();
+    let rtc_path = conn.rtc_path().map(|(a, b)| (a.to_string(), b.to_string()));
     conn.close();
     let _ = shared.video.lock().unwrap().send(VideoMsg::Stop);
     if let Some(t) = decoder_thread {
@@ -461,9 +479,10 @@ pub fn run(mut session: Session, conn: Conn, info: HostInfo, test: Option<TestRu
         presents: state.renderer.as_ref().map_or(0, |r| r.presents),
         picture: state.renderer.as_ref().map_or((0, 0), |r| r.visible),
         audio_frames_played: shared.player.frames_played.load(Ordering::Relaxed),
+        audio_frames_dropped: shared.player.frames_dropped.load(Ordering::Relaxed),
         seconds: state.started.elapsed().as_secs_f64(),
         preset: state.preset.clone(),
-        rtc_path: conn.rtc_path().map(|(a, b)| (a.to_string(), b.to_string())),
+        rtc_path,
         keys_sent: state.keys_sent,
     };
     (state.outcome.unwrap_or(Outcome::Closed), report)
@@ -884,8 +903,9 @@ impl State {
             let q = if backlog > 20 { 0.3 } else if new_lost > 0 { (1.0 - new_lost as f64 * 4.0 / new_frames.max(1) as f64).clamp(0.2, 0.8) } else { 1.0 };
             self.conn.send(&ControlMessage::new("quality_feedback", Some(json!({ "quality": q }))));
         }
-        // A broken decode or a skipped backlog needs a fresh keyframe. `video_resume` makes
-        // a Beacon send parameter sets and one; it is harmless when video wasn't paused.
+        // A broken decode, a skipped backlog or missing parameter sets need a fresh start.
+        // `video_resume` makes a Beacon send parameter sets and a keyframe; it is harmless
+        // when video wasn't paused.
         if self.shared.want_keyframe.load(Ordering::SeqCst) && self.last_keyframe_ask.elapsed() >= Duration::from_secs(1) {
             self.shared.want_keyframe.store(false, Ordering::SeqCst);
             self.last_keyframe_ask = Instant::now();

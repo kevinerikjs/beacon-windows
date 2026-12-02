@@ -28,9 +28,32 @@ released, not packaged, not pushed.
 | Windows | Settings (General, Controls, Display, Devices), pairing code, first-run welcome, window picker with live previews, Send Feedback | HTML pages in WebView2, see below |
 | Hotkey | Ctrl+Alt+Shift+B (change it in Settings) streams the front window, or goes back to the whole screen | `RegisterHotKey` |
 | Platform | tells Beam it is `"windows"` (Phoros 1.8.0 `hostPlatform`) so Beam shows a PC icon and Windows key names | |
+| Desktop input (BEAM-155) | a Beacon viewer's physical keys (`keyEvent`, HID usages), `hover` and the middle button; keys a session holds are released when it ends | SendInput by scan code (`hid.rs`), `supportsDesktopInput` |
 
 Not verified yet (the ARM VM can't do them): ViGEmBus (both pad types), hardware Media
 Foundation encoders and HEVC. These wait for a real GPU PC (BEAM-82/83).
+
+## Beacon as the viewer (BEAM-155)
+
+Beacon for Windows also views and controls another computer running Beacon (Mac or Windows),
+per `../BEACON-VIEWER.md`. Tray: "Connect to Another Computer…" (or `beacon.exe --connect`).
+
+| Part | How |
+|---|---|
+| Find and pair | Bonjour `_beam._tcp` (not this PC), paired computers, a typed address (Tailscale too); the host's six-digit code typed in a sheet. Secrets in `%APPDATA%\Beacon\viewer-pairings.json` (DPAPI) under the viewer's own device id, apart from the host's pairings |
+| Connect | `secure_hello`, `auth_request` with `clientKind: "beacon-windows"`, rtc2 accepted like Beam (frame acks on the realtime lane), TCP when rtc2 is refused or falls back |
+| Video | Media Foundation H.264 (HEVC when Windows' HEVC extension is installed), DXVA through a D3D11 device manager when the decoder takes it, else software; NV12 drawn by Direct3D 11 (flip swap chain, BT.709 shader), letterboxed, resizable, F11 borderless full screen |
+| Sound | WASAPI shared mode, PCM or AAC-LC (Media Foundation's AAC decoder), 40 to 200 ms jitter buffer, mute |
+| Input | while the window has focus: mouse hover/move/buttons with click counts/wheel in points, keys as `keyEvent` (a low-level keyboard hook takes Win, Alt+Tab, Ctrl+Esc). Ctrl+Alt+Shift releases input and opens the menu (quality, mute, full screen, disconnect); the title bar's menu has the same items. A host without `supportsDesktopInput` gets Beam's pointer, keystroke and specialKey messages |
+| Free tier | 30 minutes a day plus a 3-day first-stream trial, counted in `viewer-usage.dat` (DPAPI); `viewer_entitlement::is_unlocked()` lifts it (false until phase 3) |
+
+Test hook (any build): `beacon.exe --view <host[:port]> [--code-file <path>] [--seconds N]
+[--result <json>] [--preset P] [--no-rtc]` runs a viewer of its own beside the running Beacon,
+pairs if needed (reading the code from the file once it is newer than the start), streams in a
+real window and writes frames (TCP and rtc2), keyframes, decoded, presents, audio chunks and
+frames played, rtc2 offered/connected/fell back, to the JSON. Log: `%APPDATA%\Beacon\viewer.log`.
+Test builds (`dev-harness`) also read `BEACON_VIEWER_FREE_SECS` (the daily limit) and
+`BEACON_VIEWER_NO_TRIAL`. `BEACON_VIEWER_SOFTWARE_DECODE` skips the GPU decoder.
 
 ## Windows and settings
 
@@ -53,7 +76,7 @@ see `apps/beacon/assets/webview2/README.md`).
 - **Devices**: paired devices with last-seen time, Unpair Selected, the Tailscale address.
 
 Files in `%APPDATA%\Beacon`: `settings.json`, `phone-controls.json`, `paired-devices.json`
-(DPAPI-sealed), `beacon.log`. Starting Beacon again opens Settings in the running copy
+(DPAPI-sealed), `viewer-pairings.json` and `viewer-usage.dat` (the viewer, DPAPI), `beacon.log`. Starting Beacon again opens Settings in the running copy
 (`--settings=controls|display|devices`, `--picker`).
 
 Check for Updates reads `https://beamscreen.app/beacon-windows/latest.json`
@@ -99,3 +122,5 @@ doesn't work from an SSH session). `fake-phone` pairs and streams like Beam does
 code with a shell command (a dev-harness build writes it to `pairing-code.txt`):
 `FAKE_SECONDS=10 fake-phone <host>:7979 "<command that prints the code>" [preset]`.
 `FAKE_WINDOWS=1` also lists windows and picks `FAKE_WINDOW_APP` (default Notepad).
+`FAKE_KEY_EVENTS=1` plays a viewer's desktop input: Win+R, `notepad`, a typed line with Shift chords, hover
+moves, and a Shift left held for the host to release at session end.
