@@ -209,7 +209,7 @@ pub fn settings_json(name: &dyn Fn(&str, &str) -> Option<String>) -> Value {
     let subscription = anywhere.filter(|w| w.get("kind").and_then(|k| k.as_str()) == Some("subscription"));
     let from = |src: &str| match src {
         "licence" => ", bought on the web",
-        "link" => " from your iPhone's purchase",
+        "link" => ", from a paired device's purchase",
         _ => "",
     };
     let status = if !on {
