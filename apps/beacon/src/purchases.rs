@@ -249,7 +249,10 @@ pub fn settings_json(name: &dyn Fn(&str, &str) -> Option<String>) -> Value {
             rows.insert(0, json!({ "name": "This PC", "thisPC": true, "targets": this_pc }));
         }
     }
-    json!({ "unlocked": on, "status": status, "subtitle": subtitle, "note": note, "links": rows })
+    // complete: a one-time Unlimited and a running Beam Anywhere, so Settings hides the licence
+    // key and buy options (nothing left to get; they return if Anywhere lapses), as on the Mac.
+    let complete = on && holds_everything(&a, now());
+    json!({ "unlocked": on, "complete": complete, "status": status, "subtitle": subtitle, "note": note, "links": rows })
 }
 
 /// Where a purchase came from, in Settings' words.
@@ -279,6 +282,13 @@ fn day_month(t: u64) -> String {
 fn capitalised(s: &str) -> String {
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+/// Both a one-time Unlimited and a running Beam Anywhere (purchase_text's "both" case).
+fn holds_everything(a: &Value, t: u64) -> bool {
+    let running = a.get("anywhere").filter(|w| w.is_object()).and_then(|w| w.get("endsAt")).and_then(|e| e.as_u64()).is_some_and(|e| e > t);
+    let unlimited = a.get("unlimitedPurchase").and_then(|v| v.as_bool()).unwrap_or_else(|| a.get("unlimited").and_then(|v| v.as_bool()).unwrap_or(false) && !running);
+    running && unlimited
 }
 
 /// Settings' title and subtitle for a PC that holds a purchase (Beacon for Mac's
@@ -543,6 +553,7 @@ mod tests {
         // Both: a one-time Unlimited and a running Beam Anywhere.
         let both = json!({"unlimited": true, "unlimitedPurchase": true, "unlimitedSource": "licence", "anywhere": sub("appstore")});
         assert_eq!(purchase_text(&both, t), ("Beam Unlimited + Beam Anywhere".to_string(), "Unlimited bought on the web. Beam Anywhere bought in the App Store".to_string()));
+        assert!(holds_everything(&both, t));
         let both_free = json!({"unlimited": true, "unlimitedPurchase": true, "unlimitedSource": "appstore", "anywhere": {"kind": "gift", "endsAt": 1_807_747_200u64, "source": "appstore"}});
         assert_eq!(purchase_text(&both_free, t).1, "Unlimited bought in the App Store. Beam Anywhere free until 15 Apr");
         // Anywhere only.
@@ -558,6 +569,9 @@ mod tests {
         assert_eq!(purchase_text(&old_anywhere, t).0, "Beam Anywhere");
         let old_unlimited = json!({"unlimited": true, "unlimitedSource": "link", "anywhere": {"kind": "subscription", "endsAt": t - 10, "source": "link"}});
         assert_eq!(purchase_text(&old_unlimited, t), ("Beam Unlimited".to_string(), "From a paired device's purchase".to_string()));
+        assert!(holds_everything(&both_free, t));
+        assert!(!holds_everything(&anywhere, t));
+        assert!(!holds_everything(&unlimited, t));
         for (title, sub) in [purchase_text(&both, t), purchase_text(&anywhere, t), purchase_text(&intro, t)] {
             assert!(!title.contains(';') && !sub.contains(';') && !sub.contains('\u{2014}'));
         }

@@ -211,10 +211,10 @@ function purchaseGroup() {
       <button class="plain borderless danger" data-remove-link>Remove</button></div>`).join("")}` : "";
   return `<div>${group("Beam Unlimited", `
     <div class="row" id="purchaseStatus" style="flex-direction:column;align-items:flex-start;gap:2px"><span class="label">${status}</span>${P.subtitle ? `<span class="callout secondary">${esc(P.subtitle)}</span>` : ""}</div>
-    ${P.note ? `<div class="note">${esc(P.note)}</div>` : ""}${div}
-    <button class="plain row" id="licence" style="width:100%">Enter Licence Key…</button>
-    ${links}<div class="divider full"></div>
-    <div class="row links"><a id="buy">Buy on beamscreen.app</a></div>`)}
+    ${P.note ? `<div class="note">${esc(P.note)}</div>` : ""}
+    ${P.complete ? "" : `${div}<button class="plain row" id="licence" style="width:100%">Enter Licence Key…</button>`}
+    ${links}${P.complete ? "" : `<div class="divider full"></div>
+    <div class="row links"><a id="buy">Buy on beamscreen.app</a></div>`}`)}
     <div class="caption" style="margin:4px 0 0 2px">Devices you pair with this computer unlock automatically.</div></div>`;
 }
 
@@ -286,8 +286,8 @@ function linkRemoved(ok, error) {
 }
 
 function bindGeneral() {
-  $("#licence").onclick = openLicence;
-  $("#buy").onclick = () => beacon.send("openUrl", { url: "https://beamscreen.app/buy" });
+  if ($("#licence")) $("#licence").onclick = openLicence;
+  if ($("#buy")) $("#buy").onclick = () => beacon.send("openUrl", { url: "https://beamscreen.app/buy" });
   $$("[data-link]").forEach((row) => {
     const l = S.purchase.links[Number(row.dataset.link)];
     $("[data-remove-link]", row).onclick = () => confirmRemoveLink(l);
