@@ -7,7 +7,7 @@ and streams it to the [Beam](https://apps.apple.com/us/app/beam-stream-your-scre
 At home that happens over your own Wi-Fi. Away from home it can go over your own Tailscale network, or
 through Beam Anywhere. There is no Beam account.
 
-### Get Beacon from the [Microsoft Store](https://beamscreen.app/download)
+### Get Beacon from the [Microsoft Store](https://beamscreen.app)
 
 Free, and the Store keeps it up to date. Pair it with
 **[Beam on the App Store](https://apps.apple.com/us/app/beam-stream-your-screen/id6760154962)** and you'll
@@ -150,7 +150,7 @@ reimplemented in Rust in `crates/phoros-wire`, pinned to the Swift package's tes
 
 ## Building from source
 
-You don't need to build Beacon to use it. The [Microsoft Store](https://beamscreen.app/download) is the
+You don't need to build Beacon to use it. The [Microsoft Store](https://beamscreen.app) is the
 easy way. If you want to read or change the code, you need [Rust](https://rustup.rs) with the MSVC
 toolchain (the Visual Studio Build Tools).
 
@@ -349,7 +349,6 @@ What the package changes (`apps/beacon/src/package.rs`, the same beacon.exe runs
 - `apps/beacon-dev`: the host engine with synthetic frames for interop tests on any OS, plus
   `fake-phone` (a Rust Beam client) and `gcm-kat`.
 - `packaging`: the Microsoft Store package.
-- `tools/win-vm`: a recipe for an unattended Windows 11 Arm test VM in VMware Fusion.
 
 ## Contributing
 

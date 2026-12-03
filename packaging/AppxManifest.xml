@@ -28,7 +28,7 @@
 
   <Dependencies>
     <!-- 19041 (Windows 10 2004): screen capture without the cursor (GraphicsCaptureSession.IsCursorCaptureEnabled). -->
-    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.22000.0" MaxVersionTested="10.0.26100.0" />
   </Dependencies>
 
   <Resources>
